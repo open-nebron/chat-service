@@ -7,6 +7,7 @@ import { getUserPrivacy } from '../lib/privacy.js';
 import { ChannelChecks, checkChannelAccess } from '../lib/space-permissions.js';
 import { canManageMessages } from '@nebron/permissions';
 import { capture } from '../lib/analytics.js';
+import { recordMessageLiveStats } from '../lib/analytics-stats.js';
 
 const getMessagesParamsSchema = z
   .object({
@@ -361,14 +362,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
         });
 
-        try {
-          const today = new Date().toISOString().slice(0, 10);
-          const key = `stats:messages:${today}`;
-          await fastify.redis.incr(key);
-          await fastify.redis.expire(key, 86400 * 7);
-        } catch {
-          // Ignore
-        }
+        await recordMessageLiveStats(fastify.redis, id, message.id);
 
         try {
           await fastify.search.indexMessage({
@@ -494,14 +488,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
       });
 
-      try {
-        const today = new Date().toISOString().slice(0, 10);
-        const key = `stats:messages:${today}`;
-        await fastify.redis.incr(key);
-        await fastify.redis.expire(key, 86400 * 7);
-      } catch {
-        // Ignore
-      }
+      await recordMessageLiveStats(fastify.redis, id, message.id);
 
       try {
         await fastify.search.indexMessage({

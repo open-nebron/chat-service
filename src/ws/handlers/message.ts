@@ -5,6 +5,7 @@ import { isValidUuid } from '../../lib/conversation-id.js';
 import { getUserPrivacy } from '../../lib/privacy.js';
 import { ChannelChecks, checkChannelAccess } from '../../lib/space-permissions.js';
 import { capture } from '../../lib/analytics.js';
+import { recordMessageLiveStats } from '../../lib/analytics-stats.js';
 
 export interface MessageSendIn {
   type: 'message.send';
@@ -358,14 +359,7 @@ export async function handleMessageSend(
       forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
     });
 
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      const key = `stats:messages:${today}`;
-      await fastify.redis.incr(key);
-      await fastify.redis.expire(key, 86400 * 7);
-    } catch {
-      // Ignore
-    }
+    await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
     try {
       await fastify.search.indexMessage({
@@ -514,14 +508,7 @@ export async function handleMessageSend(
     forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
   });
 
-  try {
-    const today = new Date().toISOString().slice(0, 10);
-    const key = `stats:messages:${today}`;
-    await fastify.redis.incr(key);
-    await fastify.redis.expire(key, 86400 * 7);
-  } catch {
-    // Ignore
-  }
+  await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
   try {
     await fastify.search.indexMessage({

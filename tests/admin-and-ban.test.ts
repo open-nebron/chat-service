@@ -170,4 +170,59 @@ describe('Admin and Ban Enforcement', () => {
     const body = JSON.parse(resSuccess.body);
     expect(body.messages.today).toBeGreaterThanOrEqual(1);
   });
+
+  it('Internal analytics endpoints return aggregated message and active conversation stats cleanly', async () => {
+    const convRes = await app.inject({
+      method: 'POST',
+      url: '/conversations/group',
+      headers: { authorization: `Bearer ${await createTestToken(normalUser)}` },
+      payload: {
+        name: 'Analytics Test Group',
+        memberIds: [peerUser],
+      },
+    });
+    expect([200, 201]).toContain(convRes.statusCode);
+    const convJson = convRes.json();
+    const convId = convJson.data?.id || convJson.conversation?.id || convJson.id;
+
+    const msgRes = await app.inject({
+      method: 'POST',
+      url: `/conversations/${convId}/messages`,
+      headers: { authorization: `Bearer ${await createTestToken(normalUser)}` },
+      payload: { body: 'Analytics counter message' },
+    });
+    expect(msgRes.statusCode).toBe(201);
+
+    const since = new Date(Date.now() - 86_400_000).toISOString();
+    const until = new Date(Date.now() + 86_400_000).toISOString();
+
+    const forbidden = await app.inject({
+      method: 'GET',
+      url: `/internal/analytics/messages?since=${encodeURIComponent(since)}`,
+    });
+    expect(forbidden.statusCode).toBe(403);
+
+    const analyticsRes = await app.inject({
+      method: 'GET',
+      url: `/internal/analytics/messages?since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`,
+      headers: { 'x-internal-token': app.config.INTERNAL_TOKEN },
+    });
+    expect(analyticsRes.statusCode).toBe(200);
+    const msgAnalytics = analyticsRes.json();
+    expect(msgAnalytics.totalMessages).toBeGreaterThanOrEqual(1);
+    expect(msgAnalytics.groups.totalGroups).toBeGreaterThanOrEqual(1);
+    expect(msgAnalytics.groups.activeGroups).toBeGreaterThanOrEqual(1);
+
+    const activeRes = await app.inject({
+      method: 'GET',
+      url: `/internal/analytics/active-conversations?since=${encodeURIComponent(since)}`,
+      headers: { 'x-internal-token': app.config.INTERNAL_TOKEN },
+    });
+    expect(activeRes.statusCode).toBe(200);
+    expect(activeRes.json().activeConversations).toBeGreaterThanOrEqual(1);
+
+    // Clean rolling live counters from Redis
+    const recentMsgs = await redis.zcard('live:messages_last_minute');
+    expect(recentMsgs).toBeGreaterThanOrEqual(1);
+  });
 });

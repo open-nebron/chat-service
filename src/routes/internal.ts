@@ -9,6 +9,17 @@ const createChannelBodySchema = z
   })
   .strict();
 
+function parseDateParam(raw: string | undefined, fallback: Date, endOfDayIfDateOnly = false): Date {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const d = new Date(`${trimmed}T00:00:00.000Z`);
+    return endOfDayIfDateOnly ? new Date(d.getTime() + 86_400_000) : d;
+  }
+  const parsed = new Date(trimmed);
+  return Number.isNaN(parsed.getTime()) ? fallback : parsed;
+}
+
 export const internalRoutes: FastifyPluginAsync = async (fastify) => {
   // Middleware to check INTERNAL_TOKEN on all /internal/* routes in this plugin
   fastify.addHook('preHandler', async (request, reply) => {
@@ -102,6 +113,114 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     return reply.status(201).send({
       conversationId: conv.id,
       data: conv,
+    });
+  });
+
+  // GET /internal/analytics/messages?since=&until=
+  fastify.get('/internal/analytics/messages', async (request, reply) => {
+    const query = (request.query as { since?: string; until?: string }) || {};
+    const now = new Date();
+    const defaultSince = new Date(Date.now() - 30 * 86_400_000);
+    const since = parseDateParam(query.since, defaultSince, false);
+    const until = parseDateParam(query.until, new Date(now.getTime() + 1000), true);
+
+    const convRes = await fastify.scylla.execute('SELECT id, kind FROM conversations');
+    const convs = convRes.rows.map((r) => ({
+      id: r.id.toString(),
+      kind: String(r.kind || 'direct'),
+    }));
+
+    const dailyMap = new Map<string, { messages: number; activeConvIds: Set<string> }>();
+    const activeConvIds = new Set<string>();
+    const activeGroupIds = new Set<string>();
+    let totalMessages = 0;
+    let totalGroups = 0;
+
+    for (const c of convs) {
+      if (c.kind === 'group') totalGroups++;
+      const msgRes = await fastify.scylla.execute(
+        'SELECT created_at, deleted FROM messages WHERE conversation_id = ?',
+        [c.id],
+        { prepare: true }
+      );
+      for (const row of msgRes.rows) {
+        if (row.deleted) continue;
+        const createdAt =
+          row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
+        if (Number.isNaN(createdAt.getTime())) continue;
+        if (createdAt < since || createdAt >= until) continue;
+
+        totalMessages++;
+        activeConvIds.add(c.id);
+        if (c.kind === 'group') activeGroupIds.add(c.id);
+
+        const dateKey = createdAt.toISOString().slice(0, 10);
+        let bucket = dailyMap.get(dateKey);
+        if (!bucket) {
+          bucket = { messages: 0, activeConvIds: new Set() };
+          dailyMap.set(dateKey, bucket);
+        }
+        bucket.messages++;
+        bucket.activeConvIds.add(c.id);
+      }
+    }
+
+    const daily = Array.from(dailyMap.entries())
+      .map(([date, info]) => ({
+        date,
+        messages: info.messages,
+        activeConversations: info.activeConvIds.size,
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    return reply.status(200).send({
+      since: since.toISOString(),
+      until: until.toISOString(),
+      totalMessages,
+      totalConversations: convs.length,
+      activeConversations: activeConvIds.size,
+      daily,
+      groups: {
+        totalGroups,
+        activeGroups: activeGroupIds.size,
+      },
+    });
+  });
+
+  // GET /internal/analytics/active-conversations?since=
+  fastify.get('/internal/analytics/active-conversations', async (request, reply) => {
+    const query = (request.query as { since?: string }) || {};
+    const defaultSince = new Date(Date.now() - 86_400_000);
+    const since = parseDateParam(query.since, defaultSince, false);
+
+    const convRes = await fastify.scylla.execute('SELECT id, kind FROM conversations');
+    let activeConversations = 0;
+    let groupsActive = 0;
+    let directActive = 0;
+
+    for (const r of convRes.rows) {
+      const convId = r.id.toString();
+      const kind = String(r.kind || 'direct');
+      const latest = await fastify.scylla.execute(
+        'SELECT created_at, deleted FROM messages WHERE conversation_id = ? LIMIT 1',
+        [convId],
+        { prepare: true }
+      );
+      const row = latest.rows[0];
+      if (!row || row.deleted) continue;
+      const createdAt = row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
+      if (createdAt >= since) {
+        activeConversations++;
+        if (kind === 'group') groupsActive++;
+        else if (kind === 'direct') directActive++;
+      }
+    }
+
+    return reply.status(200).send({
+      since: since.toISOString(),
+      activeConversations,
+      groupsActive,
+      directActive,
     });
   });
 };

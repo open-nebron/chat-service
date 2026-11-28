@@ -26,6 +26,14 @@ export class PresenceManager {
     const sockets = await this.redis.hincrby(key, 'sockets', 1);
     await this.redis.hdel(key, 'lastSeenAt');
     await this.redis.expire(key, this.ttlSeconds);
+    // Approximate live online user count (best-effort INCR on first active socket)
+    if (sockets === 1 && typeof this.redis.incr === 'function') {
+      try {
+        await this.redis.incr('live:online_users');
+      } catch {
+        // Non-blocking approximate live counter
+      }
+    }
     return sockets;
   }
 
@@ -36,6 +44,17 @@ export class PresenceManager {
       const nowIso = new Date().toISOString();
       await this.redis.hset(key, 'lastSeenAt', nowIso);
       await this.redis.del(key);
+      // Approximate live online user count (best-effort DECR when user's last socket closes)
+      if (typeof this.redis.decr === 'function') {
+        try {
+          const val = await this.redis.decr('live:online_users');
+          if (val < 0 && typeof this.redis.set === 'function') {
+            await this.redis.set('live:online_users', '0');
+          }
+        } catch {
+          // Non-blocking approximate live counter
+        }
+      }
     }
     return remaining;
   }
