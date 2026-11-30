@@ -225,7 +225,28 @@ export class RedisStreamEventConsumer {
         case 'core.profile.updated': {
           const { userId } = event.payload;
           // SET profile:{userId} '<json>' EX 3600
-          await this.redis.set(`profile:${userId}`, JSON.stringify(event.payload), 'EX', 3600);
+          const profileCache = {
+            ...event.payload,
+            verified: Boolean(event.payload.verified),
+          };
+          await this.redis.set(`profile:${userId}`, JSON.stringify(profileCache), 'EX', 3600);
+          break;
+        }
+
+        case 'core.user.verified':
+        case 'core.user.unverified': {
+          const userId = event.payload.userId;
+          const isVerified = event.type === 'core.user.verified';
+          const existingRaw = await this.redis.get(`profile:${userId}`);
+          if (existingRaw) {
+            try {
+              const parsed = JSON.parse(existingRaw) as Record<string, unknown>;
+              parsed.verified = isVerified;
+              await this.redis.set(`profile:${userId}`, JSON.stringify(parsed), 'EX', 3600);
+            } catch {
+              // Ignore malformed cache
+            }
+          }
           break;
         }
 
