@@ -8,6 +8,9 @@ import { ChannelChecks, checkChannelAccess } from '../lib/space-permissions.js';
 import { canManageMessages } from '@nebron/permissions';
 import { capture } from '../lib/analytics.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
+import { parseMentions } from '../lib/mention-parser.js';
+import { emitMentionEvents } from '../lib/mention-events.js';
+import { getCachedUserProfile } from '../lib/profile-cache.js';
 
 const getMessagesParamsSchema = z
   .object({
@@ -478,6 +481,13 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
+      const { userIds: mentionUserIds } = await parseMentions(sanitized, {
+        redis: fastify.redis,
+        coreUrl: fastify.config.CORE_URL,
+        internalToken: fastify.config.INTERNAL_TOKEN,
+        log: request.log,
+      });
+
       const message = await fastify.repos.messages.insert({
         conversationId: id,
         senderId: currentUserId,
@@ -486,6 +496,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         forwardedFromId: forwardOf ? forwardOf.messageId : null,
         forwardedFromSenderId: forwardOf ? forwardSenderId : null,
         forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
+        mentions: mentionUserIds,
       });
 
       await recordMessageLiveStats(fastify.redis, id, message.id);
@@ -563,6 +574,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           : undefined,
         reactions: [],
         kind: message.kind || undefined,
+        mentions: message.mentions || [],
       };
 
       try {
@@ -579,6 +591,21 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       } catch (err: unknown) {
         request.log.warn({ err: (err as Error).message }, 'Failed publishing new message to Redis');
       }
+
+      await emitMentionEvents({
+        redis: fastify.redis,
+        eventsStream: fastify.config.EVENTS_STREAM,
+        coreUrl: fastify.config.CORE_URL,
+        internalToken: fastify.config.INTERNAL_TOKEN,
+        messageId: message.id,
+        conversationId: id,
+        conversationName: conv.name ?? null,
+        senderId: currentUserId,
+        mentionUserIds,
+        permittedRecipients: conv.kind === 'channel' ? undefined : permittedRecipients,
+        createdAt: message.createdAt,
+        log: request.log,
+      });
 
       capture(currentUserId, 'message_sent', { conversationId: id, messageId: message.id, type: message.kind || 'text' });
 
@@ -1501,6 +1528,150 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       return reply.status(200).send({
         data,
+        hasMore,
+      });
+    }
+  );
+
+  // GET /users/me/mentions?limit=20&before=<ISO> (60/min)
+  fastify.get(
+    '/users/me/mentions',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const querySchema = z
+        .object({
+          limit: z.coerce.number().int().min(1).max(50).default(20),
+          before: z.string().optional(),
+        })
+        .strict();
+      const queryResult = querySchema.safeParse(request.query);
+      if (!queryResult.success) {
+        throw new AppError('invalid_payload', queryResult.error.message, 400);
+      }
+
+      const { limit, before } = queryResult.data;
+      const currentUserId = request.user!.userId;
+
+      // Overfetch slightly to account for deleted messages, non-member groups, or blocked senders
+      const rawRows = await fastify.repos.messages.listMentionsByUser(
+        currentUserId,
+        before,
+        limit + 10
+      );
+
+      const items: Array<{
+        conversationId: string;
+        messageId: string;
+        body: string;
+        senderId: string;
+        sender: {
+          userId: string;
+          username: string;
+          name: string | null;
+          avatarUrl: string | null;
+          verified: boolean;
+        };
+        conversationPreview: {
+          kind: string;
+          name: string | null;
+          peerName: string | null;
+          avatarUrl: string | null;
+        };
+        createdAt: string;
+      }> = [];
+
+      let hasMore = false;
+      for (const row of rawRows) {
+        if (items.length >= limit) {
+          hasMore = true;
+          break;
+        }
+
+        const conv = await fastify.repos.conversations.getById(row.conversationId);
+        if (!conv || !conv.memberIds.includes(currentUserId)) {
+          continue;
+        }
+
+        const blocked = await isPeerBlocked(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          currentUserId,
+          row.senderId,
+          request.log
+        );
+        if (blocked) {
+          continue;
+        }
+
+        const msg = await fastify.repos.messages.getById(row.conversationId, row.messageId);
+        if (!msg || msg.deleted) {
+          continue;
+        }
+
+        const sender = await getCachedUserProfile(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          msg.senderId,
+          request.log
+        );
+
+        let conversationPreview: {
+          kind: string;
+          name: string | null;
+          peerName: string | null;
+          avatarUrl: string | null;
+        };
+
+        if (conv.kind === 'direct') {
+          const peerId = conv.memberIds.find((m) => m !== currentUserId) || msg.senderId;
+          const peer =
+            peerId === sender.userId
+              ? sender
+              : await getCachedUserProfile(
+                  fastify.redis,
+                  fastify.config.CORE_URL,
+                  fastify.config.INTERNAL_TOKEN,
+                  peerId,
+                  request.log
+                );
+          conversationPreview = {
+            kind: conv.kind,
+            name: null,
+            peerName: peer.name || peer.username,
+            avatarUrl: peer.avatarUrl,
+          };
+        } else {
+          conversationPreview = {
+            kind: conv.kind,
+            name: conv.name ?? 'Group',
+            peerName: null,
+            avatarUrl: null,
+          };
+        }
+
+        items.push({
+          conversationId: row.conversationId,
+          messageId: row.messageId,
+          body: msg.body,
+          senderId: msg.senderId,
+          sender,
+          conversationPreview,
+          createdAt: msg.createdAt.toISOString(),
+        });
+      }
+
+      return reply.status(200).send({
+        data: items,
         hasMore,
       });
     }

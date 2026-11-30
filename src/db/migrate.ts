@@ -115,6 +115,7 @@ export async function runMigrations(
         forwarded_from_sender_id uuid,
         forwarded_from_conversation_id uuid,
         kind            text,
+        mentions        list<uuid>,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -154,6 +155,24 @@ export async function runMigrations(
     } catch {
       // Ignore
     }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD mentions list<uuid>`);
+    } catch {
+      // Ignore
+    }
+
+    // 3a. mentions_by_user parallel lookup table
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS "${keyspace}".mentions_by_user (
+        mentioned_user_id uuid,
+        message_id        timeuuid,
+        conversation_id   uuid,
+        sender_id         uuid,
+        created_at        timestamp,
+        PRIMARY KEY ((mentioned_user_id), message_id)
+      ) WITH CLUSTERING ORDER BY (message_id DESC)
+    `);
 
     // 3b. starred_messages table
     await client.execute(`

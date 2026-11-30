@@ -6,6 +6,8 @@ import { getUserPrivacy } from '../../lib/privacy.js';
 import { ChannelChecks, checkChannelAccess } from '../../lib/space-permissions.js';
 import { capture } from '../../lib/analytics.js';
 import { recordMessageLiveStats } from '../../lib/analytics-stats.js';
+import { parseMentions } from '../../lib/mention-parser.js';
+import { emitMentionEvents } from '../../lib/mention-events.js';
 
 export interface MessageSendIn {
   type: 'message.send';
@@ -349,6 +351,13 @@ export async function handleMessageSend(
   }
 
   if (conv.requestState === 'pending') {
+    const { userIds: mentionUserIds } = await parseMentions(sanitized, {
+      redis: fastify.redis,
+      coreUrl: fastify.config.CORE_URL,
+      internalToken: fastify.config.INTERNAL_TOKEN,
+      log: fastify.log,
+    });
+
     const messageRecord = await fastify.repos.messages.insert({
       conversationId,
       senderId: socket.userId,
@@ -357,6 +366,7 @@ export async function handleMessageSend(
       forwardedFromId: forwardOf ? forwardOf.messageId : null,
       forwardedFromSenderId: forwardOf ? forwardSenderId : null,
       forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
+      mentions: mentionUserIds,
     });
 
     await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
@@ -498,6 +508,13 @@ export async function handleMessageSend(
   }
 
   // Insert message into ScyllaDB
+  const { userIds: mentionUserIds } = await parseMentions(sanitized, {
+    redis: fastify.redis,
+    coreUrl: fastify.config.CORE_URL,
+    internalToken: fastify.config.INTERNAL_TOKEN,
+    log: fastify.log,
+  });
+
   const messageRecord = await fastify.repos.messages.insert({
     conversationId,
     senderId: socket.userId,
@@ -506,6 +523,7 @@ export async function handleMessageSend(
     forwardedFromId: forwardOf ? forwardOf.messageId : null,
     forwardedFromSenderId: forwardOf ? forwardSenderId : null,
     forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
+    mentions: mentionUserIds,
   });
 
   await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
@@ -587,6 +605,7 @@ export async function handleMessageSend(
         }
       : undefined,
     reactions: [],
+    mentions: messageRecord.mentions || [],
   };
 
   // Publish to Redis channel ws:conv:{conversationId}
@@ -601,6 +620,21 @@ export async function handleMessageSend(
       originSocketId: socket.id,
     })
   );
+
+  await emitMentionEvents({
+    redis: fastify.redis,
+    eventsStream: fastify.config.EVENTS_STREAM,
+    coreUrl: fastify.config.CORE_URL,
+    internalToken: fastify.config.INTERNAL_TOKEN,
+    messageId: messageRecord.id,
+    conversationId,
+    conversationName: conv.name ?? null,
+    senderId: socket.userId,
+    mentionUserIds,
+    permittedRecipients: conv.kind === 'channel' ? undefined : permittedRecipients,
+    createdAt: messageRecord.createdAt,
+    log: fastify.log,
+  });
 
   // Ack sender with delivered: true
   socket.send(

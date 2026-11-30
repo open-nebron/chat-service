@@ -16,6 +16,7 @@ export interface Message {
   forwardedFromSenderId?: string | null;
   forwardedFromConversationId?: string | null;
   kind?: string | null;
+  mentions?: string[];
 }
 
 export interface InsertMessageParams {
@@ -27,6 +28,15 @@ export interface InsertMessageParams {
   forwardedFromSenderId?: string | null;
   forwardedFromConversationId?: string | null;
   kind?: string | null;
+  mentions?: string[];
+}
+
+export interface MentionIndexRow {
+  mentionedUserId: string;
+  messageId: string;
+  conversationId: string;
+  senderId: string;
+  createdAt: Date;
 }
 
 export class MessagesRepository {
@@ -54,13 +64,17 @@ export class MessagesRepository {
     }
     const fwdSenderUuid = params.forwardedFromSenderId ? toCassandraUuid(params.forwardedFromSenderId) : null;
     const fwdConvUuid = params.forwardedFromConversationId ? cassandra.types.Uuid.fromString(params.forwardedFromConversationId) : null;
+    const mentionIds = Array.from(new Set((params.mentions || []).filter(Boolean)));
+    const mentionUuids = mentionIds.map(toCassandraUuid);
+    const convUuid = cassandra.types.Uuid.fromString(params.conversationId);
+    const senderUuid = toCassandraUuid(params.senderId);
 
     await this.client.execute(
-      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        cassandra.types.Uuid.fromString(params.conversationId),
+        convUuid,
         messageId,
-        toCassandraUuid(params.senderId),
+        senderUuid,
         params.body,
         now,
         null,
@@ -71,9 +85,22 @@ export class MessagesRepository {
         fwdSenderUuid,
         fwdConvUuid,
         params.kind || null,
+        mentionUuids,
       ],
       { prepare: true }
     );
+
+    if (mentionUuids.length > 0) {
+      await Promise.all(
+        mentionUuids.map((mUuid) =>
+          this.client.execute(
+            'INSERT INTO mentions_by_user (mentioned_user_id, message_id, conversation_id, sender_id, created_at) VALUES (?, ?, ?, ?, ?)',
+            [mUuid, messageId, convUuid, senderUuid, now],
+            { prepare: true }
+          )
+        )
+      );
+    }
 
     return {
       id: messageId.toString(),
@@ -89,6 +116,7 @@ export class MessagesRepository {
       forwardedFromSenderId: params.forwardedFromSenderId || null,
       forwardedFromConversationId: params.forwardedFromConversationId || null,
       kind: params.kind || null,
+      mentions: mentionIds,
     };
   }
 
@@ -102,7 +130,7 @@ export class MessagesRepository {
 
     if (before) {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
       params = [
         cassandra.types.Uuid.fromString(conversationId),
         cassandra.types.TimeUuid.fromString(before),
@@ -110,7 +138,7 @@ export class MessagesRepository {
       ];
     } else {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind FROM messages WHERE conversation_id = ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions FROM messages WHERE conversation_id = ? LIMIT ?';
       params = [cassandra.types.Uuid.fromString(conversationId), limit];
     }
 
@@ -130,6 +158,7 @@ export class MessagesRepository {
       forwardedFromSenderId: row.forwarded_from_sender_id ? fromCassandraUuid(row.forwarded_from_sender_id) : null,
       forwardedFromConversationId: row.forwarded_from_conversation_id ? row.forwarded_from_conversation_id.toString() : null,
       kind: row.kind || null,
+      mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
     }));
   }
 
@@ -138,7 +167,7 @@ export class MessagesRepository {
       const convUuid = cassandra.types.Uuid.fromString(conversationId);
       const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
       const result = await this.client.execute(
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind FROM messages WHERE conversation_id = ? AND message_id = ?',
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions FROM messages WHERE conversation_id = ? AND message_id = ?',
         [convUuid, msgUuid],
         { prepare: true }
       );
@@ -162,6 +191,7 @@ export class MessagesRepository {
         forwardedFromSenderId: row.forwarded_from_sender_id ? fromCassandraUuid(row.forwarded_from_sender_id) : null,
         forwardedFromConversationId: row.forwarded_from_conversation_id ? row.forwarded_from_conversation_id.toString() : null,
         kind: row.kind || null,
+        mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
       };
     } catch {
       return null;
@@ -220,9 +250,14 @@ export class MessagesRepository {
       ],
       { prepare: true }
     );
+
+    if (msg.mentions && msg.mentions.length > 0) {
+      await this.deleteMentionsForMessage(messageId, msg.mentions);
+    }
   }
 
   async adminDelete(conversationId: string, messageId: string): Promise<void> {
+    const msg = await this.getById(conversationId, messageId);
     await this.client.execute(
       'UPDATE messages SET deleted = true WHERE conversation_id = ? AND message_id = ?',
       [
@@ -231,6 +266,63 @@ export class MessagesRepository {
       ],
       { prepare: true }
     );
+
+    if (msg?.mentions && msg.mentions.length > 0) {
+      await this.deleteMentionsForMessage(messageId, msg.mentions);
+    }
+  }
+
+  async deleteMentionsForMessage(messageId: string, mentionedUserIds: string[]): Promise<void> {
+    if (mentionedUserIds.length === 0) return;
+    const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
+    await Promise.all(
+      mentionedUserIds.map((uid) =>
+        this.client.execute(
+          'DELETE FROM mentions_by_user WHERE mentioned_user_id = ? AND message_id = ?',
+          [toCassandraUuid(uid), msgUuid],
+          { prepare: true }
+        )
+      )
+    );
+  }
+
+  async listMentionsByUser(
+    mentionedUserId: string,
+    before?: string,
+    limit: number = 20
+  ): Promise<MentionIndexRow[]> {
+    const userUuid = toCassandraUuid(mentionedUserId);
+    let query: string;
+    let params: unknown[];
+
+    if (before) {
+      let beforeUuid: cassandra.types.TimeUuid;
+      try {
+        beforeUuid = cassandra.types.TimeUuid.fromString(before);
+      } catch {
+        const dt = new Date(before);
+        if (Number.isNaN(dt.getTime())) {
+          return [];
+        }
+        beforeUuid = cassandra.types.TimeUuid.min(dt, 0);
+      }
+      query =
+        'SELECT mentioned_user_id, message_id, conversation_id, sender_id, created_at FROM mentions_by_user WHERE mentioned_user_id = ? AND message_id < ? LIMIT ?';
+      params = [userUuid, beforeUuid, limit];
+    } else {
+      query =
+        'SELECT mentioned_user_id, message_id, conversation_id, sender_id, created_at FROM mentions_by_user WHERE mentioned_user_id = ? LIMIT ?';
+      params = [userUuid, limit];
+    }
+
+    const result = await this.client.execute(query, params, { prepare: true });
+    return result.rows.map((row) => ({
+      mentionedUserId: fromCassandraUuid(row.mentioned_user_id),
+      messageId: row.message_id.toString(),
+      conversationId: row.conversation_id.toString(),
+      senderId: fromCassandraUuid(row.sender_id),
+      createdAt: row.created_at,
+    }));
   }
 
   async updateBody(
