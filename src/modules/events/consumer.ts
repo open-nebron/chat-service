@@ -250,6 +250,19 @@ export class RedisStreamEventConsumer {
           break;
         }
 
+        case 'core.user.privacy_changed': {
+          const { userId } = event.payload;
+          const [k1, k2] = await Promise.all([
+            this.redis.keys(`chat-perm:*:${userId}`),
+            this.redis.keys(`chat-perm:${userId}:*`),
+          ]);
+          const all = Array.from(new Set([...k1, ...k2]));
+          if (all.length > 0) {
+            await this.redis.del(...all);
+          }
+          break;
+        }
+
         case 'core.relationship.blocked': {
           const { fromUserId, toUserId } = event.payload;
           // Update local sockets

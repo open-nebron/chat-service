@@ -139,6 +139,47 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
 
+      // New direct conversation: check private-account DM permission (DECISION_DM_RULE)
+      const permCacheKey = `chat-perm:${currentUserId}:${peerUserId}`;
+      let permResult: { allowed: boolean; reason?: string | null } | null = null;
+      try {
+        const cachedPerm = await fastify.redis.get(permCacheKey);
+        if (cachedPerm) {
+          permResult = JSON.parse(cachedPerm) as { allowed: boolean; reason?: string | null };
+        }
+      } catch {
+        // Ignore Redis cache read error
+      }
+
+      if (!permResult) {
+        try {
+          const permRes = await fetch(
+            `${fastify.config.CORE_URL}/users/${encodeURIComponent(peerUserId)}/chat-permission?requesterId=${encodeURIComponent(currentUserId)}`,
+            {
+              headers: { 'x-internal-token': fastify.config.INTERNAL_TOKEN },
+            }
+          );
+          if (permRes.ok) {
+            permResult = (await permRes.json()) as { allowed: boolean; reason?: string | null };
+            await fastify.redis
+              .set(permCacheKey, JSON.stringify(permResult), 'EX', 300)
+              .catch(() => undefined);
+          }
+        } catch (err) {
+          request.log.warn({ err: (err as Error).message }, 'Failed checking chat-permission from core-backend');
+        }
+      }
+
+      if (permResult && permResult.allowed === false) {
+        return reply.status(403).send({
+          error: {
+            code: 'dm_not_allowed',
+            message: 'This user only accepts messages from people they follow',
+            reason: permResult.reason || 'private_account_no_mutual_follow',
+          },
+        });
+      }
+
       // New direct conversation: determine request_state based on recipient's policy
       const policy = await getMessageRequestPolicy(
         fastify.config.CORE_URL,
