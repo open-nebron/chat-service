@@ -8,7 +8,7 @@ import { ChannelChecks, checkChannelAccess } from '../lib/space-permissions.js';
 import { canManageMessages } from '@nebron/permissions';
 import { capture } from '../lib/analytics.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
-import { parseMentions } from '../lib/mention-parser.js';
+import { parseMentions, parseChannelMentions } from '../lib/mention-parser.js';
 import { emitMentionEvents } from '../lib/mention-events.js';
 import { getCachedUserProfile } from '../lib/profile-cache.js';
 
@@ -159,11 +159,27 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       // NOTE: Filter must be applied AFTER pagination (fetch page, then filter) — otherwise hasMore math breaks.
       const hasMore = messages.length === limit;
 
+      // Update per-channel read state when opening the latest page of a space channel
+      if (conv.kind === 'channel' && !before && messages.length > 0) {
+        const latest = messages[0];
+        if (latest) {
+          await fastify.repos.channelReadState.upsert(
+            currentUserId,
+            id,
+            latest.id,
+            latest.createdAt
+          );
+        }
+      }
+
       let filteredMessages = messages;
-      const otherSenderIds =
-        conv.kind === 'channel'
-          ? []
-          : Array.from(new Set(messages.map((m) => m.senderId).filter((s) => s !== currentUserId)));
+      const otherSenderIds = Array.from(
+        new Set(
+          messages
+            .filter((m) => m.kind !== 'system' && m.senderId && m.senderId !== currentUserId)
+            .map((m) => m.senderId)
+        )
+      );
 
       if (otherSenderIds.length > 0 && fastify.config?.INTERNAL_TOKEN) {
         const blockMap = await checkBlockStatus(
@@ -175,7 +191,11 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           request.log
         );
         filteredMessages = messages.filter(
-          (m) => m.senderId === currentUserId || !blockMap.get(m.senderId)?.blocked
+          (m) =>
+            m.kind === 'system' ||
+            !m.senderId ||
+            m.senderId === currentUserId ||
+            !blockMap.get(m.senderId)?.blocked
         );
       }
 
@@ -196,11 +216,14 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         return {
           id: m.id,
           conversationId: m.conversationId,
-          senderId: m.senderId,
+          senderId: m.kind === 'system' ? null : m.senderId,
           body: m.body,
           createdAt: m.createdAt.toISOString(),
           editedAt: m.editedAt ? m.editedAt.toISOString() : null,
           deleted: m.deleted,
+          pinnedAt: m.pinnedAt ? m.pinnedAt.toISOString() : null,
+          pinnedBy: m.pinnedBy || null,
+          mentions: m.mentions || [],
           replyToId: m.replyToId || undefined,
           replyTo: replyPreview
             ? {
@@ -264,8 +287,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
+      let channelPerms = 0n;
       if (conv.kind === 'channel') {
-        await checkChannelAccess(
+        channelPerms = await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
           fastify.config.INTERNAL_TOKEN,
@@ -481,12 +505,40 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
-      const { userIds: mentionUserIds } = await parseMentions(sanitized, {
-        redis: fastify.redis,
-        coreUrl: fastify.config.CORE_URL,
-        internalToken: fastify.config.INTERNAL_TOKEN,
-        log: request.log,
-      });
+      let mentionUserIds: string[];
+      if (conv.kind === 'channel' && conv.spaceId && conv.channelId) {
+        const parsed = await parseChannelMentions(sanitized, {
+          redis: fastify.redis,
+          coreUrl: fastify.config.CORE_URL,
+          internalToken: fastify.config.INTERNAL_TOKEN,
+          spacesUrl: fastify.config.SPACES_URL,
+          spaceId: conv.spaceId,
+          channelId: conv.channelId,
+          canMentionEveryone: ChannelChecks.mentionEveryone(channelPerms),
+          log: request.log,
+        });
+        mentionUserIds = parsed.userIds;
+      } else {
+        const parsed = await parseMentions(sanitized, {
+          redis: fastify.redis,
+          coreUrl: fastify.config.CORE_URL,
+          internalToken: fastify.config.INTERNAL_TOKEN,
+          log: request.log,
+        });
+        mentionUserIds = parsed.userIds;
+      }
+
+      if (conv.kind === 'channel' && mentionUserIds.length > 0 && fastify.config?.INTERNAL_TOKEN) {
+        const blockMap = await checkBlockStatus(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          currentUserId,
+          mentionUserIds,
+          request.log
+        );
+        mentionUserIds = mentionUserIds.filter((uid) => !blockMap.get(uid)?.blocked);
+      }
 
       const message = await fastify.repos.messages.insert({
         conversationId: id,
@@ -498,6 +550,15 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
         mentions: mentionUserIds,
       });
+
+      if (conv.kind === 'channel') {
+        await fastify.repos.channelReadState.upsert(
+          currentUserId,
+          id,
+          message.id,
+          message.createdAt
+        );
+      }
 
       await recordMessageLiveStats(fastify.redis, id, message.id);
 
@@ -574,6 +635,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           : undefined,
         reactions: [],
         kind: message.kind || undefined,
+        pinnedAt: null,
+        pinnedBy: null,
         mentions: message.mentions || [],
       };
 
@@ -604,6 +667,10 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         mentionUserIds,
         permittedRecipients: conv.kind === 'channel' ? undefined : permittedRecipients,
         createdAt: message.createdAt,
+        spaceId: conv.kind === 'channel' ? conv.spaceId ?? null : null,
+        channelId: conv.kind === 'channel' ? conv.channelId ?? null : null,
+        spacesUrl: fastify.config.SPACES_URL,
+        bodyPreview: sanitized.slice(0, 120),
         log: request.log,
       });
 
@@ -612,6 +679,337 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(201).send({
         data: formatted,
       });
+    }
+  );
+
+  // GET /conversations/:id/messages/pinned (60/min) — must precede :messageId route
+  fastify.get(
+    '/conversations/:id/messages/pinned',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const paramsResult = getMessagesParamsSchema.safeParse(request.params);
+      if (!paramsResult.success) {
+        throw new AppError('invalid_payload', paramsResult.error.message, 400);
+      }
+      const { id } = paramsResult.data;
+      if (!isValidUuid(id)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation id', 400);
+      }
+
+      const queryResult = getMessagesQuerySchema.safeParse(request.query);
+      if (!queryResult.success) {
+        throw new AppError('invalid_payload', queryResult.error.message, 400);
+      }
+      const { limit, before } = queryResult.data;
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      if (conv.kind === 'channel') {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.viewAndHistory,
+          request.log
+        );
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      }
+
+      const { messages, hasMore, nextCursor } = await fastify.repos.messages.listPinned(
+        id,
+        before,
+        limit
+      );
+
+      let filtered = messages;
+      const otherSenders = Array.from(
+        new Set(
+          messages
+            .filter((m) => m.kind !== 'system' && m.senderId && m.senderId !== currentUserId)
+            .map((m) => m.senderId)
+        )
+      );
+      if (otherSenders.length > 0 && fastify.config?.INTERNAL_TOKEN) {
+        const blockMap = await checkBlockStatus(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          currentUserId,
+          otherSenders,
+          request.log
+        );
+        filtered = messages.filter(
+          (m) =>
+            m.kind === 'system' ||
+            !m.senderId ||
+            m.senderId === currentUserId ||
+            !blockMap.get(m.senderId)?.blocked
+        );
+      }
+
+      const data = filtered.map((m) => ({
+        id: m.id,
+        conversationId: m.conversationId,
+        senderId: m.kind === 'system' ? null : m.senderId,
+        body: m.body,
+        createdAt: m.createdAt.toISOString(),
+        editedAt: m.editedAt ? m.editedAt.toISOString() : null,
+        deleted: m.deleted,
+        pinnedAt: m.pinnedAt ? m.pinnedAt.toISOString() : null,
+        pinnedBy: m.pinnedBy || null,
+        kind: m.kind || undefined,
+        mentions: m.mentions || [],
+      }));
+
+      return reply.status(200).send({
+        data,
+        hasMore,
+        nextCursor,
+      });
+    }
+  );
+
+  // POST /conversations/:id/messages/:messageId/pin (30/min)
+  fastify.post(
+    '/conversations/:id/messages/:messageId/pin',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const paramsResult = getSingleMessageParamsSchema.safeParse(request.params);
+      if (!paramsResult.success) {
+        throw new AppError('invalid_payload', paramsResult.error.message, 400);
+      }
+      const { id, messageId } = paramsResult.data;
+      if (!isValidUuid(id) || !isValidUuid(messageId)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation or message id', 400);
+      }
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      if (conv.kind === 'channel') {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.manageMessages,
+          request.log
+        );
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      } else if (conv.kind === 'group' && conv.ownerId && conv.ownerId !== currentUserId) {
+        throw new ForbiddenError('missing_permission', 'Only group admins can pin messages');
+      }
+
+      const { pinnedAt, newlyPinned } = await fastify.repos.messages.pinMessage(
+        id,
+        messageId,
+        currentUserId
+      );
+
+      const at = pinnedAt.toISOString();
+      try {
+        await fastify.redis.publish(
+          `ws:conv:${id}`,
+          JSON.stringify({
+            type: 'message.pinned',
+            payload: {
+              conversationId: id,
+              messageId,
+              pinnedBy: currentUserId,
+              pinnedAt: at,
+            },
+          })
+        );
+      } catch {
+        // Non-blocking WS publish
+      }
+
+      if (newlyPinned) {
+        try {
+          await fastify.redis.xadd(
+            fastify.config.EVENTS_STREAM,
+            '*',
+            'event',
+            JSON.stringify({
+              type: 'chat.message.pinned',
+              payload: {
+                conversationId: id,
+                messageId,
+                pinnedBy: currentUserId,
+                at,
+              },
+            })
+          );
+        } catch {
+          // Non-blocking stream publish
+        }
+
+        if (conv.kind === 'channel') {
+          let adminName = currentUserId.slice(0, 8);
+          try {
+            const prof = await getCachedUserProfile(
+              fastify.redis,
+              fastify.config.CORE_URL,
+              fastify.config.INTERNAL_TOKEN,
+              currentUserId,
+              request.log
+            );
+            adminName = prof.name || prof.username || adminName;
+          } catch {
+            // Fallback to short id
+          }
+
+          const sysData = { messageId, adminId: currentUserId, adminName };
+          const sysMsg = await fastify.repos.messages.insert({
+            conversationId: id,
+            senderId: null,
+            body: JSON.stringify({ type: 'pin_added', data: sysData }),
+            kind: 'system',
+            mentions: [],
+          });
+
+          const sysFormatted = {
+            id: sysMsg.id,
+            conversationId: sysMsg.conversationId,
+            senderId: null,
+            body: sysMsg.body,
+            createdAt: sysMsg.createdAt.toISOString(),
+            editedAt: null,
+            deleted: false,
+            reactions: [],
+            kind: 'system',
+          };
+
+          try {
+            await fastify.redis.publish(
+              `ws:conv:${id}`,
+              JSON.stringify({
+                type: 'message.new',
+                payload: { message: sysFormatted, senderId: null },
+              })
+            );
+            await fastify.redis.xadd(
+              fastify.config.EVENTS_STREAM,
+              '*',
+              'event',
+              JSON.stringify({
+                type: 'chat.message.system',
+                payload: {
+                  conversationId: id,
+                  messageId: sysMsg.id,
+                  systemType: 'pin_added',
+                  metadata: sysData,
+                  at: sysMsg.createdAt.toISOString(),
+                },
+              })
+            );
+          } catch {
+            // Non-blocking
+          }
+        }
+      }
+
+      return reply.status(204).send();
+    }
+  );
+
+  // DELETE /conversations/:id/messages/:messageId/pin (30/min)
+  fastify.delete(
+    '/conversations/:id/messages/:messageId/pin',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const paramsResult = getSingleMessageParamsSchema.safeParse(request.params);
+      if (!paramsResult.success) {
+        throw new AppError('invalid_payload', paramsResult.error.message, 400);
+      }
+      const { id, messageId } = paramsResult.data;
+      if (!isValidUuid(id) || !isValidUuid(messageId)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation or message id', 400);
+      }
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      if (conv.kind === 'channel') {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.manageMessages,
+          request.log
+        );
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      } else if (conv.kind === 'group' && conv.ownerId && conv.ownerId !== currentUserId) {
+        throw new ForbiddenError('missing_permission', 'Only group admins can unpin messages');
+      }
+
+      await fastify.repos.messages.unpinMessage(id, messageId);
+      const at = new Date().toISOString();
+
+      try {
+        await fastify.redis.publish(
+          `ws:conv:${id}`,
+          JSON.stringify({
+            type: 'message.unpinned',
+            payload: { conversationId: id, messageId, by: currentUserId, at },
+          })
+        );
+        await fastify.redis.xadd(
+          fastify.config.EVENTS_STREAM,
+          '*',
+          'event',
+          JSON.stringify({
+            type: 'chat.message.unpinned',
+            payload: { conversationId: id, messageId, by: currentUserId, at },
+          })
+        );
+      } catch {
+        // Non-blocking
+      }
+
+      return reply.status(204).send();
     }
   );
 
@@ -662,6 +1060,20 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new NotFoundError('message_not_found', 'Message not found');
       }
 
+      if (m.kind !== 'system' && m.senderId && m.senderId !== currentUserId && fastify.config?.INTERNAL_TOKEN) {
+        const blocked = await isPeerBlocked(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          currentUserId,
+          m.senderId,
+          request.log
+        );
+        if (blocked) {
+          throw new NotFoundError('message_not_found', 'Message not found');
+        }
+      }
+
       const reactions = await fastify.repos.reactions.listForMessage(id, messageId);
       let replyToPreview:
         | { id: string; body: string; senderId: string; createdAt: string; deleted: boolean }
@@ -682,11 +1094,13 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       const formatted = {
         id: m.id,
         conversationId: m.conversationId,
-        senderId: m.senderId,
+        senderId: m.kind === 'system' ? null : m.senderId,
         body: m.body,
         createdAt: m.createdAt.toISOString(),
         editedAt: m.editedAt ? m.editedAt.toISOString() : null,
         deleted: m.deleted,
+        pinnedAt: m.pinnedAt ? m.pinnedAt.toISOString() : null,
+        pinnedBy: m.pinnedBy || null,
         replyToId: m.replyToId || undefined,
         replyTo: replyToPreview,
         forwardedFrom: m.forwardedFromSenderId
@@ -779,7 +1193,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       if (privacy.sendReadReceipts !== false) {
         await fastify.repos.receipts.upsert(id, currentUserId, messageId);
       }
-      if (conv.kind !== 'channel') {
+      if (conv.kind === 'channel') {
+        await fastify.repos.channelReadState.upsert(currentUserId, id, messageId, msg.createdAt);
+      } else {
         await fastify.repos.userConversations.clearUnread(currentUserId, id);
       }
 
@@ -1596,7 +2012,24 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
 
         const conv = await fastify.repos.conversations.getById(row.conversationId);
-        if (!conv || !conv.memberIds.includes(currentUserId)) {
+        if (!conv) {
+          continue;
+        }
+        if (conv.kind === 'channel') {
+          try {
+            await checkChannelAccess(
+              fastify.redis,
+              fastify.config.SPACES_URL,
+              fastify.config.INTERNAL_TOKEN,
+              conv,
+              currentUserId,
+              ChannelChecks.viewAndHistory,
+              request.log
+            );
+          } catch {
+            continue;
+          }
+        } else if (!conv.memberIds.includes(currentUserId)) {
           continue;
         }
 

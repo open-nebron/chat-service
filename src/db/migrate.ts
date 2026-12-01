@@ -116,6 +116,8 @@ export async function runMigrations(
         forwarded_from_conversation_id uuid,
         kind            text,
         mentions        list<uuid>,
+        pinned_at       timestamp,
+        pinned_by       uuid,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -161,6 +163,40 @@ export async function runMigrations(
     } catch {
       // Ignore
     }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD pinned_at timestamp`);
+    } catch {
+      // Ignore
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD pinned_by uuid`);
+    } catch {
+      // Ignore
+    }
+
+    // 3b-pinned. pinned_messages lookup table
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS "${keyspace}".pinned_messages (
+        conversation_id uuid,
+        pinned_at       timestamp,
+        message_id      timeuuid,
+        pinned_by       uuid,
+        PRIMARY KEY ((conversation_id), pinned_at, message_id)
+      ) WITH CLUSTERING ORDER BY (pinned_at DESC, message_id DESC)
+    `);
+
+    // 4b. channel_read_state table for Space channels
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS "${keyspace}".channel_read_state (
+        user_id      uuid,
+        channel_id   uuid,
+        last_read_at timestamp,
+        last_read_id timeuuid,
+        PRIMARY KEY ((user_id), channel_id)
+      )
+    `);
 
     // 3a. mentions_by_user parallel lookup table
     await client.execute(`

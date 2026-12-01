@@ -17,11 +17,13 @@ export interface Message {
   forwardedFromConversationId?: string | null;
   kind?: string | null;
   mentions?: string[];
+  pinnedAt?: Date | null;
+  pinnedBy?: string | null;
 }
 
 export interface InsertMessageParams {
   conversationId: string;
-  senderId: string;
+  senderId: string | null;
   body: string;
   replyToId?: string | null;
   forwardedFromId?: string | null;
@@ -67,10 +69,10 @@ export class MessagesRepository {
     const mentionIds = Array.from(new Set((params.mentions || []).filter(Boolean)));
     const mentionUuids = mentionIds.map(toCassandraUuid);
     const convUuid = cassandra.types.Uuid.fromString(params.conversationId);
-    const senderUuid = toCassandraUuid(params.senderId);
+    const senderUuid = params.senderId ? toCassandraUuid(params.senderId) : null;
 
     await this.client.execute(
-      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         convUuid,
         messageId,
@@ -86,11 +88,13 @@ export class MessagesRepository {
         fwdConvUuid,
         params.kind || null,
         mentionUuids,
+        null,
+        null,
       ],
       { prepare: true }
     );
 
-    if (mentionUuids.length > 0) {
+    if (mentionUuids.length > 0 && senderUuid) {
       await Promise.all(
         mentionUuids.map((mUuid) =>
           this.client.execute(
@@ -105,7 +109,7 @@ export class MessagesRepository {
     return {
       id: messageId.toString(),
       conversationId: params.conversationId,
-      senderId: params.senderId,
+      senderId: params.senderId ?? '',
       body: params.body,
       createdAt: now,
       editedAt: null,
@@ -117,6 +121,8 @@ export class MessagesRepository {
       forwardedFromConversationId: params.forwardedFromConversationId || null,
       kind: params.kind || null,
       mentions: mentionIds,
+      pinnedAt: null,
+      pinnedBy: null,
     };
   }
 
@@ -130,7 +136,7 @@ export class MessagesRepository {
 
     if (before) {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
       params = [
         cassandra.types.Uuid.fromString(conversationId),
         cassandra.types.TimeUuid.fromString(before),
@@ -138,7 +144,7 @@ export class MessagesRepository {
       ];
     } else {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions FROM messages WHERE conversation_id = ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by FROM messages WHERE conversation_id = ? LIMIT ?';
       params = [cassandra.types.Uuid.fromString(conversationId), limit];
     }
 
@@ -159,6 +165,8 @@ export class MessagesRepository {
       forwardedFromConversationId: row.forwarded_from_conversation_id ? row.forwarded_from_conversation_id.toString() : null,
       kind: row.kind || null,
       mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
+      pinnedAt: row.pinned_at ?? null,
+      pinnedBy: row.pinned_by ? fromCassandraUuid(row.pinned_by) : null,
     }));
   }
 
@@ -167,7 +175,7 @@ export class MessagesRepository {
       const convUuid = cassandra.types.Uuid.fromString(conversationId);
       const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
       const result = await this.client.execute(
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions FROM messages WHERE conversation_id = ? AND message_id = ?',
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by FROM messages WHERE conversation_id = ? AND message_id = ?',
         [convUuid, msgUuid],
         { prepare: true }
       );
@@ -192,6 +200,8 @@ export class MessagesRepository {
         forwardedFromConversationId: row.forwarded_from_conversation_id ? row.forwarded_from_conversation_id.toString() : null,
         kind: row.kind || null,
         mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
+        pinnedAt: row.pinned_at ?? null,
+        pinnedBy: row.pinned_by ? fromCassandraUuid(row.pinned_by) : null,
       };
     } catch {
       return null;
@@ -250,6 +260,18 @@ export class MessagesRepository {
       ],
       { prepare: true }
     );
+
+    if (msg.pinnedAt) {
+      await this.client.execute(
+        'DELETE FROM pinned_messages WHERE conversation_id = ? AND pinned_at = ? AND message_id = ?',
+        [
+          cassandra.types.Uuid.fromString(conversationId),
+          msg.pinnedAt,
+          cassandra.types.TimeUuid.fromString(messageId),
+        ],
+        { prepare: true }
+      );
+    }
 
     if (msg.mentions && msg.mentions.length > 0) {
       await this.deleteMentionsForMessage(messageId, msg.mentions);
@@ -349,5 +371,102 @@ export class MessagesRepository {
       throw new NotFoundError('message_not_found', 'Message not found');
     }
     return updated;
+  }
+
+  async pinMessage(
+    conversationId: string,
+    messageId: string,
+    pinnedBy: string
+  ): Promise<{ pinnedAt: Date; newlyPinned: boolean }> {
+    const msg = await this.getById(conversationId, messageId);
+    if (!msg || msg.deleted) {
+      throw new NotFoundError('message_not_found', 'Message not found');
+    }
+    if (msg.pinnedAt) {
+      return { pinnedAt: msg.pinnedAt, newlyPinned: false };
+    }
+
+    const now = new Date();
+    const convUuid = cassandra.types.Uuid.fromString(conversationId);
+    const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
+    const byUuid = toCassandraUuid(pinnedBy);
+
+    await this.client.execute(
+      'UPDATE messages SET pinned_at = ?, pinned_by = ? WHERE conversation_id = ? AND message_id = ?',
+      [now, byUuid, convUuid, msgUuid],
+      { prepare: true }
+    );
+    await this.client.execute(
+      'INSERT INTO pinned_messages (conversation_id, pinned_at, message_id, pinned_by) VALUES (?, ?, ?, ?)',
+      [convUuid, now, msgUuid, byUuid],
+      { prepare: true }
+    );
+
+    return { pinnedAt: now, newlyPinned: true };
+  }
+
+  async unpinMessage(conversationId: string, messageId: string): Promise<void> {
+    const msg = await this.getById(conversationId, messageId);
+    if (!msg) {
+      throw new NotFoundError('message_not_found', 'Message not found');
+    }
+    if (!msg.pinnedAt) {
+      return;
+    }
+
+    const convUuid = cassandra.types.Uuid.fromString(conversationId);
+    const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
+
+    await this.client.execute(
+      'DELETE FROM pinned_messages WHERE conversation_id = ? AND pinned_at = ? AND message_id = ?',
+      [convUuid, msg.pinnedAt, msgUuid],
+      { prepare: true }
+    );
+    await this.client.execute(
+      'UPDATE messages SET pinned_at = null, pinned_by = null WHERE conversation_id = ? AND message_id = ?',
+      [convUuid, msgUuid],
+      { prepare: true }
+    );
+  }
+
+  async listPinned(
+    conversationId: string,
+    before?: string,
+    limit: number = 30
+  ): Promise<{ messages: Message[]; hasMore: boolean; nextCursor: string | null }> {
+    const convUuid = cassandra.types.Uuid.fromString(conversationId);
+    const fetchLimit = limit + 1;
+    let query: string;
+    let params: unknown[];
+
+    if (before) {
+      const dt = new Date(before);
+      if (Number.isNaN(dt.getTime())) {
+        return { messages: [], hasMore: false, nextCursor: null };
+      }
+      query =
+        'SELECT conversation_id, pinned_at, message_id, pinned_by FROM pinned_messages WHERE conversation_id = ? AND pinned_at < ? LIMIT ?';
+      params = [convUuid, dt, fetchLimit];
+    } else {
+      query =
+        'SELECT conversation_id, pinned_at, message_id, pinned_by FROM pinned_messages WHERE conversation_id = ? LIMIT ?';
+      params = [convUuid, fetchLimit];
+    }
+
+    const res = await this.client.execute(query, params, { prepare: true });
+    const hasMore = res.rows.length > limit;
+    const pageRows = hasMore ? res.rows.slice(0, limit) : res.rows;
+
+    const loaded = await Promise.all(
+      pageRows.map((row) => this.getById(conversationId, row.message_id.toString()))
+    );
+    const messages = loaded.filter((m): m is Message => Boolean(m && !m.deleted));
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow?.pinned_at
+        ? (lastRow.pinned_at instanceof Date ? lastRow.pinned_at : new Date(lastRow.pinned_at)).toISOString()
+        : null;
+
+    return { messages, hasMore, nextCursor };
   }
 }

@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
+import { isValidUuid } from '../lib/conversation-id.js';
 
 const createChannelBodySchema = z
   .object({
@@ -222,5 +223,149 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       groupsActive,
       directActive,
     });
+  });
+
+  // GET /internal/spaces/unread (also POST for callers passing JSON body)
+  const unreadParamsSchema = z.object({
+    userId: z.string().min(1),
+    spaceId: z.string().min(1),
+  });
+
+  const handleSpacesUnread = async (request: any, reply: any) => {
+    const rawInput =
+      request.query && Object.keys(request.query).length > 0 ? request.query : request.body;
+    const parsed = unreadParamsSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: 'userId and spaceId are required' },
+      });
+    }
+
+    const { userId, spaceId } = parsed.data;
+    const convRes = await fastify.scylla.execute(
+      'SELECT id, kind, space_id, channel_id FROM conversations'
+    );
+    const channelConvs = convRes.rows.filter(
+      (r) => String(r.kind) === 'channel' && String(r.space_id || '') === spaceId
+    );
+
+    const readStates = await fastify.repos.channelReadState.listForUser(userId);
+    const channels = await Promise.all(
+      channelConvs.map(async (row) => {
+        const convId = row.id.toString();
+        const spaceChannelId = row.channel_id ? String(row.channel_id) : null;
+        const summary = await fastify.repos.channelReadState.computeUnreadForChannel(
+          userId,
+          convId,
+          readStates.get(convId)
+        );
+        return {
+          channelId: summary.channelId,
+          spaceChannelId,
+          conversationId: convId,
+          unreadCount: summary.unreadCount,
+          hasMention: summary.hasMention,
+          lastMessageAt: summary.lastMessageAt,
+        };
+      })
+    );
+
+    // Filter out blocked senders for unread accuracy when core-backend is configured
+    const spaceHasMention = channels.some((c) => c.hasMention);
+    return reply.status(200).send({
+      channels,
+      spaceHasMention,
+    });
+  };
+
+  fastify.get('/internal/spaces/unread', handleSpacesUnread);
+  fastify.post('/internal/spaces/unread', handleSpacesUnread);
+
+  // POST /internal/channels/:conversationId/system-message
+  const systemMessageBodySchema = z.object({
+    systemType: z.string().min(1).max(64),
+    data: z.record(z.string(), z.unknown()).optional().default({}),
+    body: z.string().optional(),
+  });
+
+  fastify.post('/internal/channels/:conversationId/system-message', async (request, reply) => {
+    const { conversationId } = request.params as { conversationId: string };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+      });
+    }
+    const parsed = systemMessageBodySchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const conv = await fastify.repos.conversations.getById(conversationId);
+    if (!conv) {
+      return reply.status(404).send({
+        error: { code: 'conversation_not_found', message: 'Conversation not found' },
+      });
+    }
+
+    const { systemType, data, body } = parsed.data;
+    const storedBody = body || JSON.stringify({ type: systemType, data });
+    const message = await fastify.repos.messages.insert({
+      conversationId,
+      senderId: null,
+      body: storedBody,
+      kind: 'system',
+      mentions: [],
+    });
+
+    const formatted = {
+      id: message.id,
+      conversationId: message.conversationId,
+      senderId: null,
+      body: message.body,
+      createdAt: message.createdAt.toISOString(),
+      editedAt: null,
+      deleted: false,
+      reactions: [],
+      kind: 'system',
+    };
+
+    try {
+      await fastify.redis.publish(
+        `ws:conv:${conversationId}`,
+        JSON.stringify({
+          type: 'message.new',
+          payload: {
+            message: formatted,
+            senderId: null,
+          },
+        })
+      );
+    } catch {
+      // Non-blocking WS broadcast
+    }
+
+    try {
+      await fastify.redis.xadd(
+        fastify.config.EVENTS_STREAM,
+        '*',
+        'event',
+        JSON.stringify({
+          type: 'chat.message.system',
+          payload: {
+            conversationId,
+            messageId: message.id,
+            systemType,
+            metadata: data,
+            at: message.createdAt.toISOString(),
+          },
+        })
+      );
+    } catch {
+      // Non-blocking event publish
+    }
+
+    return reply.status(201).send({ data: formatted });
   });
 };

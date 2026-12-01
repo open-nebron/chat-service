@@ -1,6 +1,7 @@
 import type { Redis } from 'ioredis';
 import type { FastifyBaseLogger } from 'fastify';
 import { isPeerBlocked } from './block-check.js';
+import { isSpaceChannelMuted } from './space-permissions.js';
 
 export interface EmitMentionEventsParams {
   redis: Redis;
@@ -14,12 +15,16 @@ export interface EmitMentionEventsParams {
   mentionUserIds: string[];
   permittedRecipients?: string[];
   createdAt: Date;
+  spaceId?: string | null;
+  channelId?: string | null;
+  spacesUrl?: string;
+  bodyPreview?: string;
   log?: FastifyBaseLogger;
 }
 
 /**
  * Emit `chat.message.mentioned` to Redis Streams and per-user WS channels,
- * respecting membership and block filters.
+ * respecting membership and block filters. For space channels, also fans out `space.mention`.
  */
 export async function emitMentionEvents(params: EmitMentionEventsParams): Promise<void> {
   const {
@@ -34,6 +39,10 @@ export async function emitMentionEvents(params: EmitMentionEventsParams): Promis
     mentionUserIds,
     permittedRecipients,
     createdAt,
+    spaceId,
+    channelId,
+    spacesUrl,
+    bodyPreview,
     log,
   } = params;
 
@@ -92,6 +101,32 @@ export async function emitMentionEvents(params: EmitMentionEventsParams): Promis
           },
         })
       );
+
+      if (spaceId && channelId) {
+        const muted = await isSpaceChannelMuted(
+          redis,
+          spacesUrl,
+          internalToken,
+          spaceId,
+          channelId,
+          mentionedUserId
+        );
+        await redis.publish(
+          `ws:user:${mentionedUserId}`,
+          JSON.stringify({
+            type: 'space.mention',
+            payload: {
+              spaceId,
+              channelId,
+              conversationId,
+              messageId,
+              senderId,
+              messagePreview: bodyPreview || '',
+              muted,
+            },
+          })
+        );
+      }
     } catch (err) {
       log?.warn({ err: (err as Error).message, mentionedUserId }, 'Failed ws:user publish chat.message.mentioned');
     }

@@ -26,7 +26,10 @@ const plugin: FastifyPluginAsync = async (fastify) => {
     fastify.config.CORE_URL,
     fastify.config.INTERNAL_TOKEN
   );
-  const subscriptionManager = new SubscriptionManager(fastify.redis);
+  const subscriptionManager = new SubscriptionManager(fastify.redis, {
+    coreUrl: fastify.config.CORE_URL,
+    internalToken: fastify.config.INTERNAL_TOKEN,
+  });
 
   fastify.decorate('presenceManager', presenceManager);
   fastify.decorate('subscriptionManager', subscriptionManager);

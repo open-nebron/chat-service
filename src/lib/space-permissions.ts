@@ -2,6 +2,7 @@ import type { Redis } from 'ioredis';
 import {
   canAddReactions,
   canManageMessages,
+  canMentionEveryone,
   canReadHistory,
   canSend,
   canView,
@@ -193,4 +194,56 @@ export const ChannelChecks = {
   send: (p: bigint) => canView(p) && canSend(p),
   react: (p: bigint) => canView(p) && canAddReactions(p),
   manageMessages: (p: bigint) => canView(p) && canManageMessages(p),
+  mentionEveryone: (p: bigint) => canMentionEveryone(p),
 };
+
+export async function isSpaceChannelMuted(
+  redis: Redis,
+  spacesUrl: string | undefined,
+  internalToken: string | undefined,
+  spaceId: string,
+  channelId: string,
+  userId: string
+): Promise<boolean> {
+  const key = `space:mute:check:${userId}:${spaceId}:${channelId}`;
+  try {
+    const cached = await redis.get(key);
+    if (cached !== null) {
+      return cached === '1';
+    }
+  } catch {
+    // Ignore cache error
+  }
+
+  if (!spacesUrl || !internalToken) {
+    return false;
+  }
+
+  try {
+    const base = spacesUrl.replace(/\/$/, '');
+    const res = await fetch(
+      `${base}/internal/spaces/${encodeURIComponent(spaceId)}/mutes/${encodeURIComponent(
+        userId
+      )}?channelId=${encodeURIComponent(channelId)}`,
+      {
+        method: 'GET',
+        headers: {
+          'x-internal-token': internalToken,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(2000),
+      }
+    );
+    if (!res.ok) return false;
+    const data = (await res.json()) as { muted?: boolean };
+    const muted = Boolean(data.muted);
+    try {
+      await redis.set(key, muted ? '1' : '0', 'EX', 60);
+    } catch {
+      // Ignore cache write error
+    }
+    return muted;
+  } catch {
+    return false;
+  }
+}

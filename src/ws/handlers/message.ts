@@ -1,12 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import type { ExtendedWebSocket } from '../subscriptions.js';
-import { isPeerBlocked, filterGroupRecipients } from '../../lib/block-check.js';
+import { isPeerBlocked, filterGroupRecipients, checkBlockStatus } from '../../lib/block-check.js';
 import { isValidUuid } from '../../lib/conversation-id.js';
 import { getUserPrivacy } from '../../lib/privacy.js';
 import { ChannelChecks, checkChannelAccess } from '../../lib/space-permissions.js';
 import { capture } from '../../lib/analytics.js';
 import { recordMessageLiveStats } from '../../lib/analytics-stats.js';
-import { parseMentions } from '../../lib/mention-parser.js';
+import { parseMentions, parseChannelMentions } from '../../lib/mention-parser.js';
 import { emitMentionEvents } from '../../lib/mention-events.js';
 
 export interface MessageSendIn {
@@ -78,9 +78,10 @@ export async function handleMessageSend(
     return;
   }
 
+  let channelPerms = 0n;
   if (conv.kind === 'channel') {
     try {
-      await checkChannelAccess(
+      channelPerms = await checkChannelAccess(
         fastify.redis,
         fastify.config.SPACES_URL,
         fastify.config.INTERNAL_TOKEN,
@@ -508,12 +509,41 @@ export async function handleMessageSend(
   }
 
   // Insert message into ScyllaDB
-  const { userIds: mentionUserIds } = await parseMentions(sanitized, {
-    redis: fastify.redis,
-    coreUrl: fastify.config.CORE_URL,
-    internalToken: fastify.config.INTERNAL_TOKEN,
-    log: fastify.log,
-  });
+  let mentionUserIds: string[];
+  if (conv.kind === 'channel' && conv.spaceId && conv.channelId) {
+    const parsed = await parseChannelMentions(sanitized, {
+      redis: fastify.redis,
+      coreUrl: fastify.config.CORE_URL,
+      internalToken: fastify.config.INTERNAL_TOKEN,
+      spacesUrl: fastify.config.SPACES_URL,
+      spaceId: conv.spaceId,
+      channelId: conv.channelId,
+      canMentionEveryone: ChannelChecks.mentionEveryone(channelPerms),
+      log: fastify.log,
+    });
+    mentionUserIds = parsed.userIds;
+  } else {
+    const parsed = await parseMentions(sanitized, {
+      redis: fastify.redis,
+      coreUrl: fastify.config.CORE_URL,
+      internalToken: fastify.config.INTERNAL_TOKEN,
+      log: fastify.log,
+    });
+    mentionUserIds = parsed.userIds;
+  }
+
+  // Respect block filters so blocked users do not receive stored mention flags
+  if (conv.kind === 'channel' && mentionUserIds.length > 0 && fastify.config.INTERNAL_TOKEN) {
+    const blockMap = await checkBlockStatus(
+      fastify.redis,
+      fastify.config.CORE_URL,
+      fastify.config.INTERNAL_TOKEN,
+      socket.userId,
+      mentionUserIds,
+      fastify.log
+    );
+    mentionUserIds = mentionUserIds.filter((uid) => !blockMap.get(uid)?.blocked);
+  }
 
   const messageRecord = await fastify.repos.messages.insert({
     conversationId,
@@ -525,6 +555,15 @@ export async function handleMessageSend(
     forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
     mentions: mentionUserIds,
   });
+
+  if (conv.kind === 'channel') {
+    await fastify.repos.channelReadState.upsert(
+      socket.userId,
+      conversationId,
+      messageRecord.id,
+      messageRecord.createdAt
+    );
+  }
 
   await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
@@ -633,6 +672,10 @@ export async function handleMessageSend(
     mentionUserIds,
     permittedRecipients: conv.kind === 'channel' ? undefined : permittedRecipients,
     createdAt: messageRecord.createdAt,
+    spaceId: conv.kind === 'channel' ? conv.spaceId ?? null : null,
+    channelId: conv.kind === 'channel' ? conv.channelId ?? null : null,
+    spacesUrl: fastify.config.SPACES_URL,
+    bodyPreview: sanitized.slice(0, 120),
     log: fastify.log,
   });
 

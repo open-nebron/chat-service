@@ -1,6 +1,7 @@
 import type { Redis } from 'ioredis';
 import type { WebSocket } from 'ws';
 import type { SocketRateLimiter } from './rate-limit.js';
+import { isPeerBlocked } from '../lib/block-check.js';
 
 export interface ExtendedWebSocket extends WebSocket {
   id: string;
@@ -15,12 +16,18 @@ export interface ExtendedWebSocket extends WebSocket {
 
 export class SubscriptionManager {
   private readonly subscriberRedis: Redis;
+  private readonly commandRedis: Redis;
+  private readonly coreUrl?: string;
+  private readonly internalToken?: string;
   private readonly channelSockets = new Map<string, Set<ExtendedWebSocket>>();
   private readonly socketChannels = new Map<ExtendedWebSocket, Set<string>>();
   private readonly userSockets = new Map<string, Set<ExtendedWebSocket>>();
   private isClosing = false;
 
-  constructor(redis: Redis) {
+  constructor(redis: Redis, opts?: { coreUrl?: string; internalToken?: string }) {
+    this.commandRedis = redis;
+    this.coreUrl = opts?.coreUrl;
+    this.internalToken = opts?.internalToken;
     if (typeof (redis as any)?.duplicate === 'function') {
       this.subscriberRedis = redis.duplicate({ lazyConnect: false });
       if (this.subscriberRedis.status === 'wait') {
@@ -268,8 +275,38 @@ export class SubscriptionManager {
       // 4. Block checking for new messages
       if (cleanPayload.type === 'message.new') {
         const senderId = cleanPayload.payload?.senderId;
-        if (socket.blockedPeers.get(senderId)?.blocked === true) {
-          continue;
+        const msgKind = cleanPayload.payload?.message?.kind;
+        if (senderId && msgKind !== 'system' && senderId !== socket.userId) {
+          const cached = socket.blockedPeers.get(senderId);
+          if (cached?.blocked === true) {
+            continue;
+          }
+          if (!cached && this.coreUrl && this.internalToken) {
+            const coreUrl = this.coreUrl;
+            const internalToken = this.internalToken;
+            const serialized = JSON.stringify(cleanPayload);
+            isPeerBlocked(this.commandRedis, coreUrl, internalToken, socket.userId, senderId)
+              .then((blocked) => {
+                socket.blockedPeers.set(senderId, { blocked });
+                if (!blocked && socket.readyState === 1) {
+                  try {
+                    socket.send(serialized);
+                  } catch {
+                    // Socket send error, ignore
+                  }
+                }
+              })
+              .catch(() => {
+                if (socket.readyState === 1) {
+                  try {
+                    socket.send(serialized);
+                  } catch {
+                    // Ignore
+                  }
+                }
+              });
+            continue;
+          }
         }
       }
 

@@ -131,3 +131,101 @@ export async function parseMentions(
 
   return { userIds, cleanedBody: body };
 }
+
+export interface ParseChannelMentionsDeps extends ParseMentionsDeps {
+  spacesUrl?: string;
+  spaceId: string;
+  channelId: string;
+  canMentionEveryone: boolean;
+}
+
+export interface ParseChannelMentionsResult extends ParseMentionsResult {
+  mentionedEveryone: boolean;
+  mentionedRoleIds: string[];
+}
+
+const EVERYONE_MENTION_REGEX = /(?<![a-z0-9_])@everyone(?![a-z0-9_-])/i;
+
+/**
+ * Parse @username, @role, and @everyone mentions in a space channel message.
+ * @everyone is gated by MENTION_EVERYONE permission; @role and @everyone resolve
+ * via spaces-service /internal/spaces/:id/resolve-mentions.
+ */
+export async function parseChannelMentions(
+  body: string,
+  deps: ParseChannelMentionsDeps
+): Promise<ParseChannelMentionsResult> {
+  const { userIds: usernameUserIds } = await parseMentions(body, deps);
+  const hasAtSign = body.includes('@');
+  if (!hasAtSign || !deps.spacesUrl) {
+    return {
+      userIds: usernameUserIds,
+      cleanedBody: body,
+      mentionedEveryone: false,
+      mentionedRoleIds: [],
+    };
+  }
+
+  const wantsEveryone = EVERYONE_MENTION_REGEX.test(body);
+  const includeEveryone = wantsEveryone && deps.canMentionEveryone;
+
+  const seen = new Set<string>(usernameUserIds);
+  const mentionedRoleIds: string[] = [];
+  let mentionedEveryone = false;
+
+  try {
+    const base = deps.spacesUrl.replace(/\/$/, '');
+    const res = await fetch(
+      `${base}/internal/spaces/${encodeURIComponent(deps.spaceId)}/resolve-mentions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-token': deps.internalToken,
+        },
+        body: JSON.stringify({
+          body,
+          channelId: deps.channelId,
+          includeEveryone,
+        }),
+        signal: AbortSignal.timeout(2000),
+      }
+    );
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        matchedRoles?: Array<{ id: string; name: string; userIds: string[] }>;
+        allMemberIds?: string[];
+      };
+
+      if (Array.isArray(data.matchedRoles)) {
+        for (const r of data.matchedRoles) {
+          mentionedRoleIds.push(r.id);
+          for (const uid of r.userIds || []) {
+            if (uid && !seen.has(uid)) {
+              seen.add(uid);
+            }
+          }
+        }
+      }
+
+      if (includeEveryone && Array.isArray(data.allMemberIds)) {
+        mentionedEveryone = true;
+        for (const uid of data.allMemberIds) {
+          if (uid && !seen.has(uid)) {
+            seen.add(uid);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    deps.log?.warn({ err: (err as Error).message }, 'Failed resolving space channel role mentions');
+  }
+
+  return {
+    userIds: Array.from(seen),
+    cleanedBody: body,
+    mentionedEveryone,
+    mentionedRoleIds,
+  };
+}
