@@ -622,6 +622,23 @@ export class RedisStreamEventConsumer {
           break;
         }
 
+        case 'voice.spaces.participant_state_changed': {
+          if (this.redis) {
+            const evtMsg = JSON.stringify({
+              type: 'space.voice_state',
+              payload: event.payload,
+            });
+            await Promise.all([
+              this.redis
+                .del(`space:voice_state:${event.payload.spaceId}:${event.payload.channelId}`)
+                .catch(() => undefined),
+              this.redis.publish(`ws:space:${event.payload.spaceId}`, evtMsg).catch(() => undefined),
+              this.redis.publish(`ws:signal:${event.payload.userId}`, evtMsg).catch(() => undefined),
+            ]);
+          }
+          break;
+        }
+
         case 'spaces.channel.permissions.changed':
         case 'spaces.channel.deleted': {
           if (this.redis) {

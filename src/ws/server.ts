@@ -187,6 +187,7 @@ const plugin: FastifyPluginAsync = async (fastify) => {
                 );
                 if (isMember && ChannelChecks.view(permissions)) {
                   await subscriptionManager.refreshConversationSubscriptions(socket, channelConvId);
+                  await subscriptionManager.subscribe(socket, `ws:space:${conv.spaceId}`);
                 }
               } else if (conv && conv.memberIds.includes(socket.userId)) {
                 await subscriptionManager.refreshConversationSubscriptions(socket, channelConvId);
