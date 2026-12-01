@@ -46,7 +46,7 @@ export class MessagesRepository {
 
   async insert(params: InsertMessageParams): Promise<Message> {
     const messageId = cassandra.types.TimeUuid.now();
-    const now = new Date();
+    const now = messageId.getDate();
 
     let replyUuid: cassandra.types.TimeUuid | null = null;
     if (params.replyToId) {

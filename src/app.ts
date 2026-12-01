@@ -15,11 +15,13 @@ import { runMigrations } from './db/migrate.js';
 import { healthRoutes } from './routes/health.js';
 import { conversationsRoutes } from './routes/conversations.js';
 import { messagesRoutes } from './routes/messages.js';
+import { threadsRoutes } from './routes/threads.js';
 import { searchRoutes } from './routes/search.js';
 import { internalRoutes } from './routes/internal.js';
 import { searchPlugin, type SearchPluginOptions } from './plugins/search.js';
 import { startRequestExpiryJob } from './jobs/request-expiry.js';
-import { AppError } from './lib/errors.js';
+import { startThreadAutoArchiveJob } from './jobs/thread-auto-archive.js';
+import { AppError, SlowModeError } from './lib/errors.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -115,6 +117,16 @@ export async function buildApp(
 
   // Global Error Handler for standardized error envelopes
   app.setErrorHandler((error: any, _request, reply) => {
+    if (error instanceof SlowModeError) {
+      return reply.status(429).send({
+        error: {
+          code: error.code,
+          message: error.message,
+          retryAfterSeconds: error.retryAfterSeconds,
+        },
+      });
+    }
+
     if (error.statusCode === 429) {
       return reply.status(429).send({
         error: {
@@ -155,6 +167,7 @@ export async function buildApp(
   await app.register(healthRoutes);
   await app.register(conversationsRoutes);
   await app.register(messagesRoutes);
+  await app.register(threadsRoutes);
   await app.register(searchRoutes);
   await app.register(internalRoutes);
 
@@ -181,8 +194,10 @@ export async function buildApp(
   const isTestEnv = cfg.NODE_ENV === 'test' || process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
   if (!isTestEnv) {
     const expiryTimer = startRequestExpiryJob(app);
+    const threadArchiveTimer = startThreadAutoArchiveJob(app);
     app.addHook('onClose', async () => {
       clearInterval(expiryTimer);
+      clearInterval(threadArchiveTimer);
     });
   }
 

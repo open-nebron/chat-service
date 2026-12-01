@@ -23,3 +23,17 @@ export class NotFoundError extends AppError {
     this.name = 'NotFoundError';
   }
 }
+
+export class SlowModeError extends AppError {
+  public readonly retryAfterSeconds: number;
+
+  constructor(retryAfterSeconds: number) {
+    super(
+      'slow_mode',
+      `Slow mode is active. Try again in ${retryAfterSeconds}s`,
+      429
+    );
+    this.name = 'SlowModeError';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}

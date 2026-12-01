@@ -174,7 +174,7 @@ const plugin: FastifyPluginAsync = async (fastify) => {
             const channelConvId = parsed?.payload?.conversationId;
             if (typeof channelConvId === 'string' && isValidUuid(channelConvId)) {
               const conv = await fastify.repos.conversations.getById(channelConvId);
-              if (conv && conv.kind === 'channel' && conv.spaceId && conv.channelId) {
+              if (conv && (conv.kind === 'channel' || conv.kind === 'thread') && conv.spaceId && conv.channelId) {
                 const { ChannelChecks, getSpaceChannelPermissions } = await import('../lib/space-permissions.js');
                 const { isMember, permissions } = await getSpaceChannelPermissions(
                   fastify.redis,

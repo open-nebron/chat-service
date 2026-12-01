@@ -41,7 +41,7 @@ export async function handleTyping(
     return;
   }
 
-  if (conv.kind === 'channel') {
+  if (conv.kind === 'channel' || conv.kind === 'thread') {
     if (!conv.spaceId || !conv.channelId) return;
     const { isMember, permissions } = await getSpaceChannelPermissions(
       fastify.redis,

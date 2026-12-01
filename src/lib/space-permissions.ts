@@ -247,3 +247,107 @@ export async function isSpaceChannelMuted(
     return false;
   }
 }
+
+export function isSpaceConversationKind(kind: string): boolean {
+  return kind === 'channel' || kind === 'thread';
+}
+
+export interface ChannelConfig {
+  id: string;
+  spaceId: string;
+  kind: 'text' | 'voice' | 'announcement' | 'forum';
+  slowModeSeconds: number;
+}
+
+export async function getChannelConfig(
+  redis: Redis,
+  spacesUrl: string | undefined,
+  internalToken: string | undefined,
+  spaceId: string,
+  channelId: string
+): Promise<ChannelConfig> {
+  const fallback: ChannelConfig = {
+    id: channelId,
+    spaceId,
+    kind: 'text',
+    slowModeSeconds: 0,
+  };
+  const key = `space:ch_cfg:${spaceId}:${channelId}`;
+  try {
+    const cached = await redis.get(key);
+    if (cached) {
+      const parsed = JSON.parse(cached) as Partial<ChannelConfig>;
+      return {
+        id: parsed.id || channelId,
+        spaceId: parsed.spaceId || spaceId,
+        kind: (parsed.kind as ChannelConfig['kind']) || 'text',
+        slowModeSeconds: Number(parsed.slowModeSeconds ?? 0),
+      };
+    }
+  } catch {
+    // Ignore cache read error
+  }
+
+  if (!spacesUrl || !internalToken) {
+    return fallback;
+  }
+
+  try {
+    const base = spacesUrl.replace(/\/$/, '');
+    const res = await fetch(
+      `${base}/internal/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(channelId)}`,
+      {
+        method: 'GET',
+        headers: {
+          'x-internal-token': internalToken,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(2000),
+      }
+    );
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as Partial<ChannelConfig>;
+    const cfg: ChannelConfig = {
+      id: data.id || channelId,
+      spaceId: data.spaceId || spaceId,
+      kind: (data.kind as ChannelConfig['kind']) || 'text',
+      slowModeSeconds: Number(data.slowModeSeconds ?? 0),
+    };
+    try {
+      await redis.set(key, JSON.stringify(cfg), 'EX', 60);
+    } catch {
+      // Ignore cache write error
+    }
+    return cfg;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function checkAndEnforceSlowMode(
+  redis: Redis,
+  spacesUrl: string | undefined,
+  internalToken: string | undefined,
+  conv: { kind: string; spaceId?: string | null; channelId?: string | null },
+  userId: string
+): Promise<{ limited: boolean; retryAfterSeconds: number; slowModeSeconds: number }> {
+  if (!isSpaceConversationKind(conv.kind) || !conv.spaceId || !conv.channelId) {
+    return { limited: false, retryAfterSeconds: 0, slowModeSeconds: 0 };
+  }
+  const cfg = await getChannelConfig(redis, spacesUrl, internalToken, conv.spaceId, conv.channelId);
+  if (!cfg.slowModeSeconds || cfg.slowModeSeconds <= 0) {
+    return { limited: false, retryAfterSeconds: 0, slowModeSeconds: 0 };
+  }
+
+  const key = `slow:${userId}:${conv.channelId}`;
+  try {
+    const ttl = await redis.ttl(key);
+    if (ttl > 0) {
+      return { limited: true, retryAfterSeconds: ttl, slowModeSeconds: cfg.slowModeSeconds };
+    }
+    await redis.set(key, '1', 'EX', cfg.slowModeSeconds);
+  } catch {
+    // Non-fatal if Redis fails
+  }
+  return { limited: false, retryAfterSeconds: 0, slowModeSeconds: cfg.slowModeSeconds };
+}

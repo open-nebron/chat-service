@@ -1,10 +1,15 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { isValidUuid } from '../lib/conversation-id.js';
-import { AppError, ForbiddenError, NotFoundError } from '../lib/errors.js';
+import { AppError, ForbiddenError, NotFoundError, SlowModeError } from '../lib/errors.js';
 import { isPeerBlocked, filterGroupRecipients, checkBlockStatus } from '../lib/block-check.js';
 import { getUserPrivacy } from '../lib/privacy.js';
-import { ChannelChecks, checkChannelAccess } from '../lib/space-permissions.js';
+import {
+  ChannelChecks,
+  checkAndEnforceSlowMode,
+  checkChannelAccess,
+  isSpaceConversationKind,
+} from '../lib/space-permissions.js';
 import { canManageMessages } from '@nebron/permissions';
 import { capture } from '../lib/analytics.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
@@ -141,7 +146,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -211,8 +216,38 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       );
       const replyPreviewsMap = await fastify.repos.messages.batchLoadPreviews(id, replyToIds);
 
+      const threadSummaryMap = new Map<
+        string,
+        {
+          threadConversationId: string;
+          messageCount: number;
+          lastMessageAt: string;
+          archivedAt: string | null;
+          participantIds: string[];
+        }
+      >();
+      if (conv.kind === 'channel') {
+        try {
+          const channelThreads = await fastify.repos.threads.listByParent(id);
+          for (const t of channelThreads) {
+            if (t.parentMessageId) {
+              threadSummaryMap.set(t.parentMessageId, {
+                threadConversationId: t.threadConversationId,
+                messageCount: t.messageCount,
+                lastMessageAt: t.lastMessageAt.toISOString(),
+                archivedAt: t.archivedAt ? t.archivedAt.toISOString() : null,
+                participantIds: t.participantIds,
+              });
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
       const formatted = filteredMessages.map((m) => {
         const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
+        const threadSummary = threadSummaryMap.get(m.id);
         return {
           id: m.id,
           conversationId: m.conversationId,
@@ -243,6 +278,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             : undefined,
           reactions: reactionsMap.get(m.id) || [],
           kind: m.kind || undefined,
+          ...(threadSummary ? { threadSummary } : {}),
         };
       });
 
@@ -288,7 +324,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       const currentUserId = request.user!.userId;
       let channelPerms = 0n;
-      if (conv.kind === 'channel') {
+      let threadParentConvId: string | null = null;
+      if (isSpaceConversationKind(conv.kind)) {
         channelPerms = await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -298,6 +335,16 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           ChannelChecks.send,
           request.log
         );
+        if (conv.kind === 'thread') {
+          const threadMeta = await fastify.repos.threads.getByThreadId(id);
+          if (!threadMeta) {
+            throw new NotFoundError('thread_not_found', 'Thread not found');
+          }
+          if (threadMeta.archivedAt !== null) {
+            throw new ForbiddenError('thread_archived', 'Thread is archived');
+          }
+          threadParentConvId = threadMeta.parentConversationId;
+        }
       } else if (!conv.memberIds.includes(currentUserId)) {
         throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
       }
@@ -327,7 +374,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         if (!srcConv) {
           throw new NotFoundError('conversation_not_found', 'Source conversation not found');
         }
-        if (srcConv.kind === 'channel') {
+        if (isSpaceConversationKind(srcConv.kind)) {
           try {
             await checkChannelAccess(
               fastify.redis,
@@ -467,7 +514,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       let permittedRecipients: string[] = [];
 
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         permittedRecipients = [];
       } else if (conv.kind === 'group') {
         const filterRes = await filterGroupRecipients(
@@ -506,7 +553,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       let mentionUserIds: string[];
-      if (conv.kind === 'channel' && conv.spaceId && conv.channelId) {
+      if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
         const parsed = await parseChannelMentions(sanitized, {
           redis: fastify.redis,
           coreUrl: fastify.config.CORE_URL,
@@ -528,7 +575,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         mentionUserIds = parsed.userIds;
       }
 
-      if (conv.kind === 'channel' && mentionUserIds.length > 0 && fastify.config?.INTERNAL_TOKEN) {
+      if (isSpaceConversationKind(conv.kind) && mentionUserIds.length > 0 && fastify.config?.INTERNAL_TOKEN) {
         const blockMap = await checkBlockStatus(
           fastify.redis,
           fastify.config.CORE_URL,
@@ -538,6 +585,17 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           request.log
         );
         mentionUserIds = mentionUserIds.filter((uid) => !blockMap.get(uid)?.blocked);
+      }
+
+      const slowModeCheck = await checkAndEnforceSlowMode(
+        fastify.redis,
+        fastify.config.SPACES_URL,
+        fastify.config.INTERNAL_TOKEN,
+        conv,
+        currentUserId
+      );
+      if (slowModeCheck.limited) {
+        throw new SlowModeError(slowModeCheck.retryAfterSeconds);
       }
 
       const message = await fastify.repos.messages.insert({
@@ -558,6 +616,30 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           message.id,
           message.createdAt
         );
+      } else if (conv.kind === 'thread') {
+        const updatedThread = await fastify.repos.threads.recordMessage(
+          id,
+          currentUserId,
+          message.createdAt
+        );
+        if (updatedThread && threadParentConvId) {
+          await fastify.redis
+            .publish(
+              `ws:conv:${threadParentConvId}`,
+              JSON.stringify({
+                type: 'thread.reply',
+                payload: {
+                  conversationId: threadParentConvId,
+                  threadConversationId: id,
+                  parentMessageId: updatedThread.parentMessageId,
+                  messageCount: updatedThread.messageCount,
+                  lastMessageAt: updatedThread.lastMessageAt.toISOString(),
+                  senderId: currentUserId,
+                },
+              })
+            )
+            .catch(() => undefined);
+        }
       }
 
       await recordMessageLiveStats(fastify.redis, id, message.id);
@@ -574,8 +656,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         request.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
       }
 
-      // Update user_conversations for sender & recipients (skip DM inbox updates for space channels)
-      if (conv.kind !== 'channel') {
+      // Update user_conversations for sender & recipients (skip DM inbox updates for space channels/threads)
+      if (!isSpaceConversationKind(conv.kind)) {
         await fastify.repos.userConversations.upsert({
           userId: currentUserId,
           conversationId: id,
@@ -665,10 +747,10 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         conversationName: conv.name ?? null,
         senderId: currentUserId,
         mentionUserIds,
-        permittedRecipients: conv.kind === 'channel' ? undefined : permittedRecipients,
+        permittedRecipients: isSpaceConversationKind(conv.kind) ? undefined : permittedRecipients,
         createdAt: message.createdAt,
-        spaceId: conv.kind === 'channel' ? conv.spaceId ?? null : null,
-        channelId: conv.kind === 'channel' ? conv.channelId ?? null : null,
+        spaceId: isSpaceConversationKind(conv.kind) ? conv.spaceId ?? null : null,
+        channelId: isSpaceConversationKind(conv.kind) ? conv.channelId ?? null : null,
         spacesUrl: fastify.config.SPACES_URL,
         bodyPreview: sanitized.slice(0, 120),
         log: request.log,
@@ -716,7 +798,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -812,7 +894,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -969,7 +1051,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1159,7 +1241,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1195,7 +1277,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
       if (conv.kind === 'channel') {
         await fastify.repos.channelReadState.upsert(currentUserId, id, messageId, msg.createdAt);
-      } else {
+      } else if (!isSpaceConversationKind(conv.kind)) {
         await fastify.repos.userConversations.clearUnread(currentUserId, id);
       }
 
@@ -1233,7 +1315,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       const currentUserId = request.user!.userId;
       let canDeleteAnyChannelMessage = false;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         const perms = await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1344,7 +1426,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1501,7 +1583,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1655,7 +1737,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1766,7 +1848,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -1870,7 +1952,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
-      if (conv.kind === 'channel') {
+      if (isSpaceConversationKind(conv.kind)) {
         await checkChannelAccess(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -2015,7 +2097,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         if (!conv) {
           continue;
         }
-        if (conv.kind === 'channel') {
+        if (isSpaceConversationKind(conv.kind)) {
           try {
             await checkChannelAccess(
               fastify.redis,

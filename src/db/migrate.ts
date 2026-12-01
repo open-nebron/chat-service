@@ -198,6 +198,33 @@ export async function runMigrations(
       )
     `);
 
+    // 4c. thread_metadata table for Space text & forum threads
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS "${keyspace}".thread_metadata (
+        thread_conversation_id uuid,
+        parent_conversation_id uuid,
+        parent_message_id      timeuuid,
+        created_by             uuid,
+        created_at             timestamp,
+        archived_at            timestamp,
+        auto_archive_minutes   int,
+        title                  text,
+        tags                   list<text>,
+        last_message_at        timestamp,
+        message_count          int,
+        participant_ids        set<uuid>,
+        PRIMARY KEY ((thread_conversation_id))
+      )
+    `);
+
+    try {
+      await client.execute(
+        `CREATE INDEX IF NOT EXISTS threads_by_parent ON "${keyspace}".thread_metadata (parent_conversation_id)`
+      );
+    } catch {
+      // Ignore if index already exists
+    }
+
     // 3a. mentions_by_user parallel lookup table
     await client.execute(`
       CREATE TABLE IF NOT EXISTS "${keyspace}".mentions_by_user (

@@ -3,7 +3,12 @@ import type { ExtendedWebSocket } from '../subscriptions.js';
 import { isPeerBlocked, filterGroupRecipients, checkBlockStatus } from '../../lib/block-check.js';
 import { isValidUuid } from '../../lib/conversation-id.js';
 import { getUserPrivacy } from '../../lib/privacy.js';
-import { ChannelChecks, checkChannelAccess } from '../../lib/space-permissions.js';
+import {
+  ChannelChecks,
+  checkAndEnforceSlowMode,
+  checkChannelAccess,
+  isSpaceConversationKind,
+} from '../../lib/space-permissions.js';
 import { capture } from '../../lib/analytics.js';
 import { recordMessageLiveStats } from '../../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../../lib/mention-parser.js';
@@ -79,7 +84,8 @@ export async function handleMessageSend(
   }
 
   let channelPerms = 0n;
-  if (conv.kind === 'channel') {
+  let threadParentConvId: string | null = null;
+  if (isSpaceConversationKind(conv.kind)) {
     try {
       channelPerms = await checkChannelAccess(
         fastify.redis,
@@ -99,6 +105,30 @@ export async function handleMessageSend(
         })
       );
       return;
+    }
+    if (conv.kind === 'thread') {
+      const threadMeta = await fastify.repos.threads.getByThreadId(conversationId);
+      if (!threadMeta) {
+        socket.send(
+          JSON.stringify({
+            type: 'error',
+            payload: { code: 'thread_not_found', message: 'Thread not found' },
+            ...(ackId !== undefined ? { ackId } : {}),
+          })
+        );
+        return;
+      }
+      if (threadMeta.archivedAt !== null) {
+        socket.send(
+          JSON.stringify({
+            type: 'error',
+            payload: { code: 'thread_archived', message: 'Thread is archived' },
+            ...(ackId !== undefined ? { ackId } : {}),
+          })
+        );
+        return;
+      }
+      threadParentConvId = threadMeta.parentConversationId;
     }
   } else if (!conv.memberIds.includes(socket.userId)) {
     socket.send(
@@ -168,7 +198,7 @@ export async function handleMessageSend(
       );
       return;
     }
-    if (srcConv.kind === 'channel') {
+    if (isSpaceConversationKind(srcConv.kind)) {
       try {
         await checkChannelAccess(
           fastify.redis,
@@ -266,7 +296,7 @@ export async function handleMessageSend(
   // Determine recipients and check block state
   let permittedRecipients: string[] = [];
 
-  if (conv.kind === 'channel') {
+  if (isSpaceConversationKind(conv.kind)) {
     permittedRecipients = [];
   } else if (conv.kind === 'group') {
     const filterRes = await filterGroupRecipients(
@@ -510,7 +540,7 @@ export async function handleMessageSend(
 
   // Insert message into ScyllaDB
   let mentionUserIds: string[];
-  if (conv.kind === 'channel' && conv.spaceId && conv.channelId) {
+  if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
     const parsed = await parseChannelMentions(sanitized, {
       redis: fastify.redis,
       coreUrl: fastify.config.CORE_URL,
@@ -533,7 +563,7 @@ export async function handleMessageSend(
   }
 
   // Respect block filters so blocked users do not receive stored mention flags
-  if (conv.kind === 'channel' && mentionUserIds.length > 0 && fastify.config.INTERNAL_TOKEN) {
+  if (isSpaceConversationKind(conv.kind) && mentionUserIds.length > 0 && fastify.config.INTERNAL_TOKEN) {
     const blockMap = await checkBlockStatus(
       fastify.redis,
       fastify.config.CORE_URL,
@@ -543,6 +573,28 @@ export async function handleMessageSend(
       fastify.log
     );
     mentionUserIds = mentionUserIds.filter((uid) => !blockMap.get(uid)?.blocked);
+  }
+
+  const slowModeCheck = await checkAndEnforceSlowMode(
+    fastify.redis,
+    fastify.config.SPACES_URL,
+    fastify.config.INTERNAL_TOKEN,
+    conv,
+    socket.userId
+  );
+  if (slowModeCheck.limited) {
+    socket.send(
+      JSON.stringify({
+        type: 'error',
+        payload: {
+          code: 'slow_mode',
+          message: `Slow mode is active. Try again in ${slowModeCheck.retryAfterSeconds}s`,
+          retryAfterSeconds: slowModeCheck.retryAfterSeconds,
+        },
+        ...(ackId !== undefined ? { ackId } : {}),
+      })
+    );
+    return;
   }
 
   const messageRecord = await fastify.repos.messages.insert({
@@ -563,6 +615,30 @@ export async function handleMessageSend(
       messageRecord.id,
       messageRecord.createdAt
     );
+  } else if (conv.kind === 'thread') {
+    const updatedThread = await fastify.repos.threads.recordMessage(
+      conversationId,
+      socket.userId,
+      messageRecord.createdAt
+    );
+    if (updatedThread && threadParentConvId) {
+      await fastify.redis
+        .publish(
+          `ws:conv:${threadParentConvId}`,
+          JSON.stringify({
+            type: 'thread.reply',
+            payload: {
+              conversationId: threadParentConvId,
+              threadConversationId: conversationId,
+              parentMessageId: updatedThread.parentMessageId,
+              messageCount: updatedThread.messageCount,
+              lastMessageAt: updatedThread.lastMessageAt.toISOString(),
+              senderId: socket.userId,
+            },
+          })
+        )
+        .catch(() => undefined);
+    }
   }
 
   await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
@@ -579,8 +655,8 @@ export async function handleMessageSend(
     fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
   }
 
-  // Update user_conversations for sender & recipients (skip DM inbox updates for space channels)
-  if (conv.kind !== 'channel') {
+  // Update user_conversations for sender & recipients (skip DM inbox updates for space channels/threads)
+  if (!isSpaceConversationKind(conv.kind)) {
     await fastify.repos.userConversations.upsert({
       userId: socket.userId,
       conversationId,
@@ -670,10 +746,10 @@ export async function handleMessageSend(
     conversationName: conv.name ?? null,
     senderId: socket.userId,
     mentionUserIds,
-    permittedRecipients: conv.kind === 'channel' ? undefined : permittedRecipients,
+    permittedRecipients: isSpaceConversationKind(conv.kind) ? undefined : permittedRecipients,
     createdAt: messageRecord.createdAt,
-    spaceId: conv.kind === 'channel' ? conv.spaceId ?? null : null,
-    channelId: conv.kind === 'channel' ? conv.channelId ?? null : null,
+    spaceId: isSpaceConversationKind(conv.kind) ? conv.spaceId ?? null : null,
+    channelId: isSpaceConversationKind(conv.kind) ? conv.channelId ?? null : null,
     spacesUrl: fastify.config.SPACES_URL,
     bodyPreview: sanitized.slice(0, 120),
     log: fastify.log,
@@ -744,7 +820,7 @@ export async function handleMessageRead(
     return;
   }
 
-  if (conv.kind === 'channel') {
+  if (isSpaceConversationKind(conv.kind)) {
     try {
       await checkChannelAccess(
         fastify.redis,
@@ -819,7 +895,7 @@ export async function handleMessageRead(
     );
   }
 
-  if (conv.kind !== 'channel') {
+  if (!isSpaceConversationKind(conv.kind)) {
     await fastify.repos.userConversations.clearUnread(socket.userId, conversationId);
   }
 

@@ -9,6 +9,7 @@ import { StarredMessagesRepository } from '../db/repositories/starred-messages.j
 import { ReactionsRepository } from '../db/repositories/reactions.js';
 import { ConversationInvitesRepository } from '../db/repositories/conversation-invites.js';
 import { ChannelReadStateRepository } from '../db/repositories/channel-read-state.js';
+import { ThreadsRepository } from '../db/repositories/threads.js';
 
 export interface Repositories {
   conversations: ConversationsRepository;
@@ -20,6 +21,7 @@ export interface Repositories {
   reactions: ReactionsRepository;
   conversationInvites: ConversationInvitesRepository;
   channelReadState: ChannelReadStateRepository;
+  threads: ThreadsRepository;
 }
 
 declare module 'fastify' {
@@ -39,6 +41,7 @@ export const reposPlugin: FastifyPluginAsync = fp(async (fastify) => {
     reactions: new ReactionsRepository(fastify.scylla),
     conversationInvites: new ConversationInvitesRepository(fastify.scylla),
     channelReadState: new ChannelReadStateRepository(fastify.scylla),
+    threads: new ThreadsRepository(fastify.scylla),
   };
 
   fastify.decorate('repos', repos);

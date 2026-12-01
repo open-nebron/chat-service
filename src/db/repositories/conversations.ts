@@ -197,6 +197,48 @@ export class ConversationsRepository {
     };
   }
 
+  async createThreadConversation(params: {
+    id?: string;
+    spaceId: string | null;
+    channelId: string | null;
+    createdBy: string;
+    name: string | null;
+  }): Promise<Conversation> {
+    const id = params.id || crypto.randomUUID();
+    const now = new Date();
+    const creatorUuid = toCassandraUuid(params.createdBy);
+
+    await this.client.execute(
+      'INSERT INTO conversations (id, kind, created_at, created_by, name, owner_id, member_count, member_ids, space_id, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        cassandra.types.Uuid.fromString(id),
+        'thread',
+        now,
+        creatorUuid,
+        params.name,
+        null,
+        0,
+        [],
+        params.spaceId,
+        params.channelId,
+      ],
+      { prepare: true }
+    );
+
+    return {
+      id,
+      kind: 'thread',
+      createdAt: now,
+      createdBy: params.createdBy,
+      name: params.name,
+      ownerId: null,
+      memberCount: 0,
+      memberIds: [],
+      spaceId: params.spaceId,
+      channelId: params.channelId,
+    };
+  }
+
   async updateName(
     conversationId: string,
     newName: string,

@@ -1681,9 +1681,9 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(404).send({ error: { code: 'not_found', message: 'Conversation not found' } });
       }
 
-      if (conv.kind === 'channel') {
+      if (conv.kind === 'channel' || conv.kind === 'thread') {
         if (!conv.spaceId || !conv.channelId) {
-          return reply.status(200).send({ isMember: false, kind: 'channel' });
+          return reply.status(200).send({ isMember: false, kind: conv.kind });
         }
         const { isMember } = await getSpaceChannelPermissions(
           fastify.redis,
@@ -1696,7 +1696,7 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         );
         return reply.status(200).send({
           isMember,
-          kind: 'channel',
+          kind: conv.kind,
           role: isMember ? 'member' : undefined,
         });
       }
