@@ -16,6 +16,11 @@ import { recordMessageLiveStats } from '../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../lib/mention-parser.js';
 import { emitMentionEvents } from '../lib/mention-events.js';
 import { getCachedUserProfile } from '../lib/profile-cache.js';
+import {
+  fetchSpaceEmojisMap,
+  resolveCustomEmojiTokens,
+  type SpaceCustomEmojiItem,
+} from '../lib/space-emojis.js';
 
 const getMessagesParamsSchema = z
   .object({
@@ -245,9 +250,21 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
+      let spaceEmojiMap = new Map<string, SpaceCustomEmojiItem>();
+      if ((conv.kind === 'channel' || conv.kind === 'thread') && conv.spaceId) {
+        spaceEmojiMap = await fetchSpaceEmojisMap(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv.spaceId
+        );
+      }
+
       const formatted = filteredMessages.map((m) => {
         const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
         const threadSummary = threadSummaryMap.get(m.id);
+        const resolvedEmojis =
+          m.kind !== 'system' ? resolveCustomEmojiTokens(m.body, spaceEmojiMap) : [];
         return {
           id: m.id,
           conversationId: m.conversationId,
@@ -278,6 +295,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             : undefined,
           reactions: reactionsMap.get(m.id) || [],
           kind: m.kind || undefined,
+          ...(resolvedEmojis.length > 0 ? { resolvedEmojis } : {}),
           ...(threadSummary ? { threadSummary } : {}),
         };
       });
@@ -698,6 +716,17 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
+      let postResolvedEmojis: Array<{ token: string; name: string; imageUrl: string }> = [];
+      if (isSpaceConversationKind(conv.kind) && conv.spaceId) {
+        const emojiMap = await fetchSpaceEmojisMap(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv.spaceId
+        );
+        postResolvedEmojis = resolveCustomEmojiTokens(message.body, emojiMap);
+      }
+
       const formatted = {
         id: message.id,
         conversationId: message.conversationId,
@@ -720,6 +749,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         pinnedAt: null,
         pinnedBy: null,
         mentions: message.mentions || [],
+        ...(postResolvedEmojis.length > 0 ? { resolvedEmojis: postResolvedEmojis } : {}),
       };
 
       try {

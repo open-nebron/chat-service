@@ -368,4 +368,78 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
 
     return reply.status(201).send({ data: formatted });
   });
+
+  // GET /internal/analytics/spaces/:spaceId/messages?since=&until=
+  fastify.get('/internal/analytics/spaces/:spaceId/messages', async (request, reply) => {
+    const { spaceId } = request.params as { spaceId: string };
+    const query = (request.query as { since?: string; until?: string }) || {};
+    const now = new Date();
+    const defaultSince = new Date(now.getTime() - 30 * 86_400_000);
+    const since = parseDateParam(query.since, defaultSince, false);
+    const until = parseDateParam(query.until, new Date(now.getTime() + 1000), true);
+
+    const convRes = await fastify.scylla.execute(
+      'SELECT id, kind, space_id, channel_id FROM conversations'
+    );
+    const spaceConvs = convRes.rows.filter(
+      (r) =>
+        (String(r.kind) === 'channel' || String(r.kind) === 'thread') &&
+        String(r.space_id || '') === spaceId
+    );
+
+    let totalMessages = 0;
+    let reactionsCount = 0;
+    const hourlyCounts = new Array(24).fill(0);
+    const perChannelMap = new Map<string, { count: number; authors: Set<string> }>();
+
+    for (const c of spaceConvs) {
+      const convId = c.id.toString();
+      const chKey = c.channel_id ? String(c.channel_id) : convId;
+      const msgRes = await fastify.scylla.execute(
+        'SELECT message_id, sender_id, created_at, deleted, kind FROM messages WHERE conversation_id = ?',
+        [convId],
+        { prepare: true }
+      );
+      const bucket = perChannelMap.get(chKey) ?? { count: 0, authors: new Set<string>() };
+      const msgIds: string[] = [];
+
+      for (const row of msgRes.rows) {
+        if (row.deleted || row.kind === 'system') continue;
+        const createdAt =
+          row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
+        if (Number.isNaN(createdAt.getTime())) continue;
+        if (createdAt < since || createdAt >= until) continue;
+
+        totalMessages++;
+        bucket.count++;
+        if (row.sender_id) bucket.authors.add(row.sender_id.toString());
+        hourlyCounts[createdAt.getUTCHours()]++;
+        if (row.message_id) msgIds.push(row.message_id.toString());
+      }
+
+      if (msgIds.length > 0) {
+        const reactMap = await fastify.repos.reactions.batchLoadForMessages(convId, msgIds);
+        for (const list of reactMap.values()) {
+          reactionsCount += list.length;
+        }
+      }
+
+      if (bucket.count > 0) {
+        perChannelMap.set(chKey, bucket);
+      }
+    }
+
+    const perChannel = Array.from(perChannelMap.entries()).map(([channelId, info]) => ({
+      channelId,
+      count: info.count,
+      uniqueAuthors: info.authors.size,
+    }));
+
+    return reply.status(200).send({
+      totalMessages,
+      perChannel,
+      reactionsCount,
+      hourlyCounts,
+    });
+  });
 };
