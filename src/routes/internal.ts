@@ -1,6 +1,13 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { isValidUuid } from '../lib/conversation-id.js';
+import { isPeerBlocked, filterGroupRecipients } from '../lib/block-check.js';
+import {
+  ChannelChecks,
+  checkChannelAccess,
+  isSpaceConversationKind,
+} from '../lib/space-permissions.js';
+import { recordMessageLiveStats } from '../lib/analytics-stats.js';
 
 const createChannelBodySchema = z
   .object({
@@ -442,4 +449,302 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       hourlyCounts,
     });
   });
+
+  // POST /internal/conversations/:conversationId/check-member
+  const checkMemberBodySchema = z.object({
+    userId: z.string().min(1),
+  });
+
+  fastify.post('/internal/conversations/:conversationId/check-member', async (request, reply) => {
+    const { conversationId } = request.params as { conversationId: string };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(200).send({ isMember: false, canSend: false });
+    }
+    const parsed = checkMemberBodySchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const { userId } = parsed.data;
+    const conv = await fastify.repos.conversations.getById(conversationId);
+    if (!conv) {
+      return reply.status(200).send({ isMember: false, canSend: false });
+    }
+
+    if (isSpaceConversationKind(conv.kind)) {
+      let canView = false;
+      let canSend = false;
+      try {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          userId,
+          ChannelChecks.view,
+          request.log
+        );
+        canView = true;
+      } catch {
+        canView = false;
+      }
+      if (canView) {
+        try {
+          await checkChannelAccess(
+            fastify.redis,
+            fastify.config.SPACES_URL,
+            fastify.config.INTERNAL_TOKEN,
+            conv,
+            userId,
+            ChannelChecks.send,
+            request.log
+          );
+          canSend = true;
+        } catch {
+          canSend = false;
+        }
+      }
+      if (conv.kind === 'thread' && canSend) {
+        const threadMeta = await fastify.repos.threads.getByThreadId(conversationId);
+        if (!threadMeta || threadMeta.archivedAt !== null) {
+          canSend = false;
+        }
+      }
+      return reply.status(200).send({ isMember: canView, canSend });
+    }
+
+    const isMember = conv.memberIds.includes(userId);
+    return reply.status(200).send({ isMember, canSend: isMember });
+  });
+
+  // POST /internal/conversations/:conversationId/location-message
+  const locationMessageBodySchema = z.object({
+    senderId: z.string().min(1),
+    kind: z.enum(['location_static', 'location_live']),
+    body: z.string().min(2).max(4000),
+  });
+
+  fastify.post(
+    '/internal/conversations/:conversationId/location-message',
+    async (request, reply) => {
+      const { conversationId } = request.params as { conversationId: string };
+      if (!isValidUuid(conversationId)) {
+        return reply.status(400).send({
+          error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+        });
+      }
+
+      const parsed = locationMessageBodySchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: { code: 'invalid_payload', message: parsed.error.message },
+        });
+      }
+
+      const { senderId, kind, body } = parsed.data;
+      const conv = await fastify.repos.conversations.getById(conversationId);
+      if (!conv) {
+        return reply.status(404).send({
+          error: { code: 'conversation_not_found', message: 'Conversation not found' },
+        });
+      }
+
+      let threadParentConvId: string | null = null;
+      if (isSpaceConversationKind(conv.kind)) {
+        try {
+          await checkChannelAccess(
+            fastify.redis,
+            fastify.config.SPACES_URL,
+            fastify.config.INTERNAL_TOKEN,
+            conv,
+            senderId,
+            ChannelChecks.send,
+            request.log
+          );
+        } catch (err: any) {
+          const status = err?.statusCode || 403;
+          return reply.status(status).send({
+            error: {
+              code: err?.code || 'forbidden',
+              message: err?.message || 'Permission denied',
+            },
+          });
+        }
+        if (conv.kind === 'thread') {
+          const threadMeta = await fastify.repos.threads.getByThreadId(conversationId);
+          if (!threadMeta) {
+            return reply.status(404).send({
+              error: { code: 'thread_not_found', message: 'Thread not found' },
+            });
+          }
+          if (threadMeta.archivedAt !== null) {
+            return reply.status(403).send({
+              error: { code: 'thread_archived', message: 'Thread is archived' },
+            });
+          }
+          threadParentConvId = threadMeta.parentConversationId;
+        }
+      } else if (!conv.memberIds.includes(senderId)) {
+        return reply.status(403).send({
+          error: { code: 'not_a_member', message: 'User is not a member of this conversation' },
+        });
+      }
+
+      if (conv.requestState === 'rejected') {
+        return reply.status(204).send();
+      }
+
+      let permittedRecipients: string[] = [];
+      if (conv.requestState !== 'pending') {
+        if (isSpaceConversationKind(conv.kind)) {
+          permittedRecipients = [];
+        } else if (conv.kind === 'group') {
+          const filterRes = await filterGroupRecipients(
+            fastify.redis,
+            fastify.config.CORE_URL,
+            fastify.config.INTERNAL_TOKEN,
+            senderId,
+            conv.memberIds,
+            request.log
+          );
+          permittedRecipients = filterRes.permitted;
+          if (permittedRecipients.length === 0) {
+            return reply.status(204).send();
+          }
+        } else {
+          const recipientId = conv.memberIds.find((m) => m !== senderId) || senderId;
+          if (recipientId !== senderId && fastify.config?.INTERNAL_TOKEN) {
+            const isBlocked = await isPeerBlocked(
+              fastify.redis,
+              fastify.config.CORE_URL,
+              fastify.config.INTERNAL_TOKEN,
+              senderId,
+              recipientId,
+              request.log
+            );
+            if (isBlocked) {
+              return reply.status(204).send();
+            }
+            permittedRecipients = [recipientId];
+          }
+        }
+      }
+
+      const previewLabel = kind === 'location_live' ? '[Live Location]' : '[Location]';
+      const message = await fastify.repos.messages.insert({
+        conversationId,
+        senderId,
+        body,
+        kind,
+        mentions: [],
+      });
+
+      await recordMessageLiveStats(fastify.redis, conversationId, message.id).catch(() => {});
+
+      if (conv.kind === 'channel') {
+        await fastify.repos.channelReadState.upsert(
+          senderId,
+          conversationId,
+          message.id,
+          message.createdAt
+        );
+      } else if (conv.kind === 'thread') {
+        const updatedThread = await fastify.repos.threads.recordMessage(
+          conversationId,
+          senderId,
+          message.createdAt
+        );
+        if (updatedThread && threadParentConvId) {
+          await fastify.redis
+            .publish(
+              `ws:conv:${threadParentConvId}`,
+              JSON.stringify({
+                type: 'thread.reply',
+                payload: {
+                  conversationId: threadParentConvId,
+                  threadConversationId: conversationId,
+                  parentMessageId: updatedThread.parentMessageId,
+                  messageCount: updatedThread.messageCount,
+                  lastMessageAt: updatedThread.lastMessageAt.toISOString(),
+                  senderId,
+                },
+              })
+            )
+            .catch(() => undefined);
+        }
+      } else if (conv.requestState === 'pending') {
+        const recipientId = conv.memberIds.find((m) => m !== senderId) || null;
+        await fastify.repos.userConversations.upsert({
+          userId: senderId,
+          conversationId,
+          lastMessageId: message.id,
+          lastMessageAt: message.createdAt,
+          lastMessageBody: previewLabel,
+          otherUserId: recipientId,
+          unreadDelta: 0,
+          isPending: true,
+        });
+      } else {
+        await fastify.repos.userConversations.upsert({
+          userId: senderId,
+          conversationId,
+          lastMessageId: message.id,
+          lastMessageAt: message.createdAt,
+          lastMessageBody: previewLabel,
+          otherUserId: conv.kind === 'direct' ? permittedRecipients[0] || null : null,
+          unreadDelta: 0,
+        });
+        for (const recId of permittedRecipients) {
+          await fastify.repos.userConversations.upsert({
+            userId: recId,
+            conversationId,
+            lastMessageId: message.id,
+            lastMessageAt: message.createdAt,
+            lastMessageBody: previewLabel,
+            otherUserId: conv.kind === 'direct' ? senderId : null,
+            unreadDelta: 1,
+          });
+        }
+      }
+
+      const formatted = {
+        id: message.id,
+        conversationId: message.conversationId,
+        senderId: message.senderId,
+        body: message.body,
+        createdAt: message.createdAt.toISOString(),
+        editedAt: null,
+        deleted: false,
+        reactions: [],
+        kind,
+        pinnedAt: null,
+        pinnedBy: null,
+        mentions: [],
+      };
+
+      if (conv.requestState !== 'pending') {
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${conversationId}`,
+            JSON.stringify({
+              type: 'message.new',
+              payload: {
+                message: formatted,
+                senderId,
+              },
+            })
+          );
+        } catch (err: unknown) {
+          request.log.warn(
+            { err: (err as Error).message },
+            'Failed publishing location message to Redis'
+          );
+        }
+      }
+
+      return reply.status(201).send({ data: formatted });
+    }
+  );
 };

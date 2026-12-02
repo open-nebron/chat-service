@@ -286,7 +286,10 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
           const threadSummary = threadSummaryMap.get(m.id);
           const resolvedEmojis =
-            m.kind !== 'system' && m.kind !== 'sticker'
+            m.kind !== 'system' &&
+            m.kind !== 'sticker' &&
+            m.kind !== 'location_static' &&
+            m.kind !== 'location_live'
               ? resolveCustomEmojiTokens(m.body, spaceEmojiMap)
               : [];
           const rawReactions = reactionsMap.get(m.id) || [];
@@ -2726,6 +2729,14 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         if (blocked) {
           throw new NotFoundError('message_not_found', 'Message not found');
         }
+      }
+
+      if (
+        message.kind === 'sticker' ||
+        message.kind === 'location_static' ||
+        message.kind === 'location_live'
+      ) {
+        throw new AppError('invalid_payload', 'Message has no translatable text', 400);
       }
 
       const sourceText = message.body?.trim();

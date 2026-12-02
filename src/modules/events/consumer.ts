@@ -143,6 +143,82 @@ export class RedisStreamEventConsumer {
         }
       }
 
+      // Handle V6-5 live location Redis stream events directly before @nebron/contracts parseEvent
+      if (fields.type === 'core.location.live_updated') {
+        const p = (payloadObj || {}) as {
+          shareId?: string;
+          conversationId?: string | null;
+          ownerId?: string;
+          lat?: number;
+          lng?: number;
+          accuracy?: number;
+          updatedAt?: string;
+          liveUntil?: string;
+        };
+        if (p.conversationId && p.shareId) {
+          await this.redis
+            .publish(
+              `ws:conv:${p.conversationId}`,
+              JSON.stringify({
+                type: 'location.live_update',
+                payload: {
+                  shareId: p.shareId,
+                  conversationId: p.conversationId,
+                  ownerId: p.ownerId,
+                  lat: p.lat,
+                  lng: p.lng,
+                  accuracy: p.accuracy,
+                  updatedAt: p.updatedAt,
+                  liveUntil: p.liveUntil,
+                  revoked: false,
+                },
+              })
+            )
+            .catch(() => {});
+        }
+        await this.ack(messageId);
+        return;
+      }
+
+      if (fields.type === 'core.location.live_stopped') {
+        const p = (payloadObj || {}) as {
+          shareId?: string;
+          conversationId?: string | null;
+          ownerId?: string;
+          revokedAt?: string;
+        };
+        if (p.conversationId && p.shareId) {
+          const updatePayload = {
+            shareId: p.shareId,
+            conversationId: p.conversationId,
+            ownerId: p.ownerId,
+            revoked: true,
+            updatedAt: p.revokedAt,
+            revokedAt: p.revokedAt,
+          };
+          await this.redis
+            .publish(
+              `ws:conv:${p.conversationId}`,
+              JSON.stringify({
+                type: 'location.live_update',
+                payload: updatePayload,
+              })
+            )
+            .catch(() => {});
+          await this.redis
+            .publish(
+              `ws:conv:${p.conversationId}`,
+              JSON.stringify({
+                type: 'location.live_stopped',
+                payload: updatePayload,
+              })
+            )
+            .catch(() => {});
+        }
+        await this.ack(messageId);
+        return;
+      }
+
       event = parseEvent({
         type: fields.type,
         payload: payloadObj,
