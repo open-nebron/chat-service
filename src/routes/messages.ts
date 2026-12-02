@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import { isValidUuid } from '../lib/conversation-id.js';
 import { AppError, ForbiddenError, NotFoundError, SlowModeError } from '../lib/errors.js';
@@ -15,7 +16,7 @@ import { capture } from '../lib/analytics.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../lib/mention-parser.js';
 import { emitMentionEvents } from '../lib/mention-events.js';
-import { getCachedUserProfile } from '../lib/profile-cache.js';
+import { getCachedUserProfile, getUserPreferredLanguage } from '../lib/profile-cache.js';
 import {
   fetchSpaceEmojisMap,
   resolveCustomEmojiTokens,
@@ -2218,6 +2219,194 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(200).send({
         data: items,
         hasMore,
+      });
+    }
+  );
+
+  // POST /messages/:messageId/translate?lang=<targetLang> (30/min per user)
+  fastify.post(
+    '/messages/:messageId/translate',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { messageId } = request.params as { messageId?: string };
+      const { lang } = (request.query as { lang?: string } | undefined) || {};
+      const bodyLang = (request.body as { lang?: string } | undefined)?.lang;
+
+      if (!messageId || !isValidUuid(messageId)) {
+        throw new AppError('invalid_uuid', 'Invalid message id', 400);
+      }
+
+      const rawLang = (lang || bodyLang)?.trim();
+      if (rawLang && !/^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(rawLang)) {
+        throw new AppError('invalid_payload', 'lang must be a valid BCP-47 language tag', 400);
+      }
+
+      const message = await fastify.repos.messages.getByMessageId(messageId);
+      if (!message || message.deleted) {
+        throw new NotFoundError('message_not_found', 'Message not found');
+      }
+
+      const conv = await fastify.repos.conversations.getById(message.conversationId);
+      const currentUserId = request.user!.userId;
+      if (!conv) {
+        throw new NotFoundError('message_not_found', 'Message not found');
+      }
+
+      if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.viewAndHistory,
+          request.log
+        );
+      } else if (conv.kind === 'thread') {
+        const threadMeta = await fastify.repos.threads.getByThreadId(conv.id);
+        const parentConv = threadMeta?.parentConversationId
+          ? await fastify.repos.conversations.getById(threadMeta.parentConversationId)
+          : null;
+        if (parentConv && isSpaceConversationKind(parentConv.kind)) {
+          await checkChannelAccess(
+            fastify.redis,
+            fastify.config.SPACES_URL,
+            fastify.config.INTERNAL_TOKEN,
+            parentConv,
+            currentUserId,
+            ChannelChecks.viewAndHistory,
+            request.log
+          );
+        } else if (!parentConv?.memberIds.includes(currentUserId)) {
+          throw new ForbiddenError('not_a_member', 'You are not a member of this conversation');
+        }
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'You are not a member of this conversation');
+      }
+
+      if (
+        message.kind !== 'system' &&
+        message.senderId &&
+        message.senderId !== currentUserId &&
+        fastify.config?.INTERNAL_TOKEN
+      ) {
+        const blocked = await isPeerBlocked(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          currentUserId,
+          message.senderId,
+          request.log
+        );
+        if (blocked) {
+          throw new NotFoundError('message_not_found', 'Message not found');
+        }
+      }
+
+      const sourceText = message.body?.trim();
+      if (!sourceText) {
+        throw new AppError('invalid_payload', 'Message has no translatable text', 400);
+      }
+
+      const resolvedLang = (
+        rawLang ||
+        (await getUserPreferredLanguage(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          currentUserId,
+          request.log
+        ))
+      ).trim();
+
+      const parts = resolvedLang.split('-');
+      const primary = (parts[0] || 'en').toLowerCase();
+      const targetLang =
+        parts.length === 1
+          ? primary
+          : `${primary}-${parts.slice(1).join('-')}`;
+
+      const textDigest = crypto.createHash('sha256').update(sourceText, 'utf8').digest('hex');
+      const cacheKey = `translation:${textDigest}:${targetLang}`;
+
+      try {
+        const cached = await fastify.redis.get(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached) as {
+            translatedText: string;
+            detectedLang: string;
+          };
+          return reply.status(200).send({
+            translatedText: parsed.translatedText,
+            detectedLang: parsed.detectedLang,
+            sourceLang: parsed.detectedLang,
+            targetLang,
+            fromCache: true,
+          });
+        }
+      } catch {
+        // Fail open on Redis read errors
+      }
+
+      const coreRes = await fetch(`${fastify.config.CORE_URL}/internal/translate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-token': fastify.config.INTERNAL_TOKEN,
+        },
+        body: JSON.stringify({
+          text: sourceText,
+          targetLang,
+        }),
+      });
+
+      if (!coreRes.ok) {
+        const errPayload = (await coreRes.json().catch(() => null)) as {
+          error?: { code?: string; message?: string };
+        } | null;
+        throw new AppError(
+          errPayload?.error?.code || 'translation_failed',
+          errPayload?.error?.message || `Translation service failed (${coreRes.status})`,
+          coreRes.status >= 400 && coreRes.status < 600 ? coreRes.status : 502
+        );
+      }
+
+      const translated = (await coreRes.json()) as {
+        translatedText: string;
+        detectedLang: string;
+        targetLang?: string;
+        fromCache?: boolean;
+      };
+
+      const detectedLang = translated.detectedLang || 'und';
+      try {
+        await fastify.redis.set(
+          cacheKey,
+          JSON.stringify({
+            translatedText: translated.translatedText,
+            detectedLang,
+          }),
+          'EX',
+          30 * 24 * 60 * 60
+        );
+      } catch {
+        // Fail open on Redis write errors
+      }
+
+      return reply.status(200).send({
+        translatedText: translated.translatedText,
+        detectedLang,
+        sourceLang: detectedLang,
+        targetLang,
+        fromCache: Boolean(translated.fromCache),
       });
     }
   );

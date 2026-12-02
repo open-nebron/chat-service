@@ -64,3 +64,40 @@ export async function getCachedUserProfile(
 
   return fallback;
 }
+
+/**
+ * Fetches viewer's preferred BCP-47 language from core-backend (short 60s Redis cache).
+ */
+export async function getUserPreferredLanguage(
+  redis: Redis,
+  coreUrl: string,
+  internalToken: string,
+  userId: string,
+  log?: FastifyBaseLogger
+): Promise<string> {
+  const cacheKey = `user_lang:${userId}`;
+  try {
+    const cached = await redis.get(cacheKey);
+    if (cached) return cached;
+  } catch {
+    // Ignore Redis read error
+  }
+
+  try {
+    const res = await fetch(`${coreUrl}/users/${encodeURIComponent(userId)}`, {
+      headers: { 'x-internal-token': internalToken },
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { language?: string };
+      if (data.language && data.language.trim()) {
+        const normalized = data.language.trim();
+        await redis.set(cacheKey, normalized, 'EX', 60).catch(() => undefined);
+        return normalized;
+      }
+    }
+  } catch (err) {
+    log?.warn({ err: (err as Error).message, userId }, 'Failed fetching user language from core-backend');
+  }
+
+  return 'en';
+}

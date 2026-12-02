@@ -150,7 +150,11 @@ export class MessagesRepository {
 
     const result = await this.client.execute(query, params, { prepare: true });
 
-    return result.rows.map((row) => ({
+    return result.rows.map((row) => this.mapRow(row));
+  }
+
+  private mapRow(row: any): Message {
+    return {
       id: row.message_id.toString(),
       conversationId: row.conversation_id.toString(),
       senderId: fromCassandraUuid(row.sender_id),
@@ -167,7 +171,7 @@ export class MessagesRepository {
       mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
       pinnedAt: row.pinned_at ?? null,
       pinnedBy: row.pinned_by ? fromCassandraUuid(row.pinned_by) : null,
-    }));
+    };
   }
 
   async getById(conversationId: string, messageId: string): Promise<Message | null> {
@@ -185,24 +189,23 @@ export class MessagesRepository {
         return null;
       }
 
-      return {
-        id: row.message_id.toString(),
-        conversationId: row.conversation_id.toString(),
-        senderId: fromCassandraUuid(row.sender_id),
-        body: row.body,
-        createdAt: row.created_at,
-        editedAt: row.edited_at,
-        editCount: row.edit_count ?? 0,
-        deleted: row.deleted,
-        replyToId: row.reply_to_id ? row.reply_to_id.toString() : null,
-        forwardedFromId: row.forwarded_from_id ? row.forwarded_from_id.toString() : null,
-        forwardedFromSenderId: row.forwarded_from_sender_id ? fromCassandraUuid(row.forwarded_from_sender_id) : null,
-        forwardedFromConversationId: row.forwarded_from_conversation_id ? row.forwarded_from_conversation_id.toString() : null,
-        kind: row.kind || null,
-        mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
-        pinnedAt: row.pinned_at ?? null,
-        pinnedBy: row.pinned_by ? fromCassandraUuid(row.pinned_by) : null,
-      };
+      return this.mapRow(row);
+    } catch {
+      return null;
+    }
+  }
+
+  async getByMessageId(messageId: string): Promise<Message | null> {
+    try {
+      const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
+      const result = await this.client.execute(
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by FROM messages WHERE message_id = ? LIMIT 1 ALLOW FILTERING',
+        [msgUuid],
+        { prepare: true }
+      );
+
+      const row = result.first();
+      return row ? this.mapRow(row) : null;
     } catch {
       return null;
     }

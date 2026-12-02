@@ -176,6 +176,14 @@ export async function runMigrations(
       // Ignore
     }
 
+    try {
+      await client.execute(
+        `CREATE INDEX IF NOT EXISTS messages_message_id_idx ON "${keyspace}".messages (message_id)`
+      );
+    } catch {
+      // Ignore if index already exists or is being built
+    }
+
     // 3b-pinned. pinned_messages lookup table
     await client.execute(`
       CREATE TABLE IF NOT EXISTS "${keyspace}".pinned_messages (
