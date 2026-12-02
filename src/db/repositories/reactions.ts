@@ -5,6 +5,9 @@ export interface ReactionSummary {
   emoji: string;
   count: number;
   userIds: string[];
+  stickerId?: string;
+  stickerUrl?: string;
+  stickerName?: string;
 }
 
 export class ReactionsRepository {

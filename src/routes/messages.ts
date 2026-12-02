@@ -22,6 +22,11 @@ import {
   resolveCustomEmojiTokens,
   type SpaceCustomEmojiItem,
 } from '../lib/space-emojis.js';
+import {
+  fetchAuthorizedSticker,
+  hydrateReactionSummaries,
+  STICKER_REACTION_PREFIX,
+} from '../lib/stickers.js';
 
 const getMessagesParamsSchema = z
   .object({
@@ -102,6 +107,21 @@ const reactionParamsSchema = z
     id: z.string(),
     messageId: z.string(),
     emoji: z.string(),
+  })
+  .strict();
+
+const stickerReactionParamsSchema = z
+  .object({
+    id: z.string(),
+    messageId: z.string(),
+    stickerId: z.string(),
+  })
+  .strict();
+
+const postStickerMessageBodySchema = z
+  .object({
+    stickerId: z.string().trim().min(1).max(128),
+    replyToId: z.string().optional(),
   })
   .strict();
 
@@ -261,45 +281,58 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         );
       }
 
-      const formatted = filteredMessages.map((m) => {
-        const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
-        const threadSummary = threadSummaryMap.get(m.id);
-        const resolvedEmojis =
-          m.kind !== 'system' ? resolveCustomEmojiTokens(m.body, spaceEmojiMap) : [];
-        return {
-          id: m.id,
-          conversationId: m.conversationId,
-          senderId: m.kind === 'system' ? null : m.senderId,
-          body: m.body,
-          createdAt: m.createdAt.toISOString(),
-          editedAt: m.editedAt ? m.editedAt.toISOString() : null,
-          deleted: m.deleted,
-          pinnedAt: m.pinnedAt ? m.pinnedAt.toISOString() : null,
-          pinnedBy: m.pinnedBy || null,
-          mentions: m.mentions || [],
-          replyToId: m.replyToId || undefined,
-          replyTo: replyPreview
-            ? {
-                id: replyPreview.id,
-                body: replyPreview.body,
-                senderId: replyPreview.senderId,
-                createdAt: replyPreview.createdAt.toISOString(),
-                deleted: replyPreview.deleted,
-              }
-            : undefined,
-          forwardedFrom: m.forwardedFromSenderId
-            ? {
-                senderId: m.forwardedFromSenderId,
-                messageId: m.forwardedFromId || undefined,
-                conversationId: m.forwardedFromConversationId || undefined,
-              }
-            : undefined,
-          reactions: reactionsMap.get(m.id) || [],
-          kind: m.kind || undefined,
-          ...(resolvedEmojis.length > 0 ? { resolvedEmojis } : {}),
-          ...(threadSummary ? { threadSummary } : {}),
-        };
-      });
+      const formatted = await Promise.all(
+        filteredMessages.map(async (m) => {
+          const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
+          const threadSummary = threadSummaryMap.get(m.id);
+          const resolvedEmojis =
+            m.kind !== 'system' && m.kind !== 'sticker'
+              ? resolveCustomEmojiTokens(m.body, spaceEmojiMap)
+              : [];
+          const rawReactions = reactionsMap.get(m.id) || [];
+          const reactions = rawReactions.some((r) => r.emoji.startsWith(STICKER_REACTION_PREFIX))
+            ? await hydrateReactionSummaries(
+                rawReactions,
+                fastify.redis,
+                fastify.config.CORE_URL,
+                fastify.config.INTERNAL_TOKEN
+              )
+            : rawReactions;
+          return {
+            id: m.id,
+            conversationId: m.conversationId,
+            senderId: m.kind === 'system' ? null : m.senderId,
+            body: m.body,
+            createdAt: m.createdAt.toISOString(),
+            editedAt: m.editedAt ? m.editedAt.toISOString() : null,
+            deleted: m.deleted,
+            pinnedAt: m.pinnedAt ? m.pinnedAt.toISOString() : null,
+            pinnedBy: m.pinnedBy || null,
+            mentions: m.mentions || [],
+            replyToId: m.replyToId || undefined,
+            replyTo: replyPreview
+              ? {
+                  id: replyPreview.id,
+                  body: replyPreview.body,
+                  senderId: replyPreview.senderId,
+                  createdAt: replyPreview.createdAt.toISOString(),
+                  deleted: replyPreview.deleted,
+                }
+              : undefined,
+            forwardedFrom: m.forwardedFromSenderId
+              ? {
+                  senderId: m.forwardedFromSenderId,
+                  messageId: m.forwardedFromId || undefined,
+                  conversationId: m.forwardedFromConversationId || undefined,
+                }
+              : undefined,
+            reactions,
+            kind: m.kind || undefined,
+            ...(resolvedEmojis.length > 0 ? { resolvedEmojis } : {}),
+            ...(threadSummary ? { threadSummary } : {}),
+          };
+        })
+      );
 
       return reply.status(200).send({
         data: formatted,
@@ -788,6 +821,287 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       });
 
       capture(currentUserId, 'message_sent', { conversationId: id, messageId: message.id, type: message.kind || 'text' });
+
+      return reply.status(201).send({
+        data: formatted,
+      });
+    }
+  );
+
+  // POST /conversations/:id/messages/sticker (30/min)
+  fastify.post(
+    '/conversations/:id/messages/sticker',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const paramsResult = getMessagesParamsSchema.safeParse(request.params);
+      if (!paramsResult.success) {
+        throw new AppError('invalid_payload', paramsResult.error.message, 400);
+      }
+
+      const { id } = paramsResult.data;
+      if (!isValidUuid(id)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation id', 400);
+      }
+
+      const bodyResult = postStickerMessageBodySchema.safeParse(request.body);
+      if (!bodyResult.success) {
+        throw new AppError('invalid_payload', bodyResult.error.message, 400);
+      }
+
+      const { stickerId, replyToId } = bodyResult.data;
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      let threadParentConvId: string | null = null;
+      if (isSpaceConversationKind(conv.kind)) {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.send,
+          request.log
+        );
+        if (conv.kind === 'thread') {
+          const threadMeta = await fastify.repos.threads.getByThreadId(id);
+          if (!threadMeta) {
+            throw new NotFoundError('thread_not_found', 'Thread not found');
+          }
+          if (threadMeta.archivedAt !== null) {
+            throw new ForbiddenError('thread_archived', 'Thread is archived');
+          }
+          threadParentConvId = threadMeta.parentConversationId;
+        }
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      }
+
+      if (replyToId) {
+        if (!isValidUuid(replyToId)) {
+          throw new AppError('invalid_uuid', 'Invalid replyToId', 400);
+        }
+        const replyTarget = await fastify.repos.messages.getById(id, replyToId);
+        if (!replyTarget) {
+          throw new AppError('reply_to_not_found', 'Reply target message not found in conversation', 400);
+        }
+        if (replyTarget.deleted) {
+          throw new AppError('reply_to_deleted', 'Cannot reply to a deleted message', 400);
+        }
+      }
+
+      const sticker = await fetchAuthorizedSticker(
+        fastify.config.CORE_URL,
+        fastify.config.INTERNAL_TOKEN,
+        stickerId,
+        currentUserId,
+        true
+      );
+
+      const stickerBody = JSON.stringify({
+        stickerId: sticker.id,
+        packId: sticker.packId,
+        fileUrl: sticker.fileUrl,
+        name: sticker.name,
+        format: sticker.format,
+        width: sticker.width,
+        height: sticker.height,
+      });
+
+      if (conv.requestState === 'rejected') {
+        return reply.status(204).send();
+      }
+
+      let permittedRecipients: string[] = [];
+      if (conv.requestState !== 'pending') {
+        if (isSpaceConversationKind(conv.kind)) {
+          permittedRecipients = [];
+        } else if (conv.kind === 'group') {
+          const filterRes = await filterGroupRecipients(
+            fastify.redis,
+            fastify.config.CORE_URL,
+            fastify.config.INTERNAL_TOKEN,
+            currentUserId,
+            conv.memberIds,
+            request.log
+          );
+          permittedRecipients = filterRes.permitted;
+          if (permittedRecipients.length === 0) {
+            return reply.status(204).send();
+          }
+        } else {
+          const recipientId = conv.memberIds.find((m) => m !== currentUserId) || currentUserId;
+          if (recipientId !== currentUserId && fastify.config?.INTERNAL_TOKEN) {
+            const isBlocked = await isPeerBlocked(
+              fastify.redis,
+              fastify.config.CORE_URL,
+              fastify.config.INTERNAL_TOKEN,
+              currentUserId,
+              recipientId,
+              request.log
+            );
+            if (isBlocked) {
+              return reply.status(204).send();
+            }
+            permittedRecipients = [recipientId];
+          }
+        }
+      }
+
+      const slowModeCheck = await checkAndEnforceSlowMode(
+        fastify.redis,
+        fastify.config.SPACES_URL,
+        fastify.config.INTERNAL_TOKEN,
+        conv,
+        currentUserId
+      );
+      if (slowModeCheck.limited) {
+        throw new SlowModeError(slowModeCheck.retryAfterSeconds);
+      }
+
+      const message = await fastify.repos.messages.insert({
+        conversationId: id,
+        senderId: currentUserId,
+        body: stickerBody,
+        kind: 'sticker',
+        replyToId: replyToId || null,
+      });
+
+      await recordMessageLiveStats(fastify.redis, id, message.id);
+
+      if (conv.kind === 'channel') {
+        await fastify.repos.channelReadState.upsert(
+          currentUserId,
+          id,
+          message.id,
+          message.createdAt
+        );
+      } else if (conv.kind === 'thread') {
+        const updatedThread = await fastify.repos.threads.recordMessage(
+          id,
+          currentUserId,
+          message.createdAt
+        );
+        if (updatedThread && threadParentConvId) {
+          await fastify.redis
+            .publish(
+              `ws:conv:${threadParentConvId}`,
+              JSON.stringify({
+                type: 'thread.reply',
+                payload: {
+                  conversationId: threadParentConvId,
+                  threadConversationId: id,
+                  parentMessageId: updatedThread.parentMessageId,
+                  messageCount: updatedThread.messageCount,
+                  lastMessageAt: updatedThread.lastMessageAt.toISOString(),
+                  senderId: currentUserId,
+                },
+              })
+            )
+            .catch(() => undefined);
+        }
+      } else if (conv.requestState === 'pending') {
+        const recipientId = conv.memberIds.find((m) => m !== currentUserId) || null;
+        await fastify.repos.userConversations.upsert({
+          userId: currentUserId,
+          conversationId: id,
+          lastMessageId: message.id,
+          lastMessageAt: message.createdAt,
+          lastMessageBody: '[Sticker]',
+          otherUserId: recipientId,
+          unreadDelta: 0,
+          isPending: true,
+        });
+      } else {
+        await fastify.repos.userConversations.upsert({
+          userId: currentUserId,
+          conversationId: id,
+          lastMessageId: message.id,
+          lastMessageAt: message.createdAt,
+          lastMessageBody: '[Sticker]',
+          otherUserId: conv.kind === 'direct' ? (permittedRecipients[0] || null) : null,
+          unreadDelta: 0,
+        });
+        for (const recId of permittedRecipients) {
+          await fastify.repos.userConversations.upsert({
+            userId: recId,
+            conversationId: id,
+            lastMessageId: message.id,
+            lastMessageAt: message.createdAt,
+            lastMessageBody: '[Sticker]',
+            otherUserId: conv.kind === 'direct' ? currentUserId : null,
+            unreadDelta: 1,
+          });
+        }
+      }
+
+      let replyToPreview:
+        | { id: string; body: string; senderId: string; createdAt: string; deleted: boolean }
+        | undefined;
+      if (message.replyToId) {
+        const r = await fastify.repos.messages.getById(id, message.replyToId);
+        if (r) {
+          replyToPreview = {
+            id: r.id,
+            body: r.body,
+            senderId: r.senderId,
+            createdAt: r.createdAt.toISOString(),
+            deleted: r.deleted,
+          };
+        }
+      }
+
+      const formatted = {
+        id: message.id,
+        conversationId: message.conversationId,
+        senderId: message.senderId,
+        body: message.body,
+        createdAt: message.createdAt.toISOString(),
+        editedAt: message.editedAt ? message.editedAt.toISOString() : null,
+        deleted: message.deleted,
+        replyToId: message.replyToId || undefined,
+        replyTo: replyToPreview,
+        reactions: [],
+        kind: 'sticker',
+        pinnedAt: null,
+        pinnedBy: null,
+        mentions: [],
+      };
+
+      if (conv.requestState !== 'pending') {
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${id}`,
+            JSON.stringify({
+              type: 'message.new',
+              payload: {
+                message: formatted,
+                senderId: currentUserId,
+              },
+            })
+          );
+        } catch (err: unknown) {
+          request.log.warn({ err: (err as Error).message }, 'Failed publishing sticker message to Redis');
+        }
+      }
+
+      capture(currentUserId, 'message_sent', {
+        conversationId: id,
+        messageId: message.id,
+        type: 'sticker',
+      });
 
       return reply.status(201).send({
         data: formatted,
@@ -1734,6 +2048,279 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
     }
   );
 
+  const handleAddReaction = async (
+    request: any,
+    reply: any,
+    id: string,
+    messageId: string,
+    emojiToken: string
+  ) => {
+    if (!isValidUuid(id) || !isValidUuid(messageId)) {
+      throw new AppError('invalid_uuid', 'Invalid conversation id or message id', 400);
+    }
+
+    const emoji = emojiToken.trim();
+    if (!emoji || emoji.length > 80) {
+      throw new AppError('invalid_payload', 'Invalid emoji parameter', 400);
+    }
+
+    const conv = await fastify.repos.conversations.getById(id);
+    if (!conv) {
+      throw new NotFoundError('conversation_not_found', 'Conversation not found');
+    }
+
+    const currentUserId = request.user!.userId;
+    if (isSpaceConversationKind(conv.kind)) {
+      await checkChannelAccess(
+        fastify.redis,
+        fastify.config.SPACES_URL,
+        fastify.config.INTERNAL_TOKEN,
+        conv,
+        currentUserId,
+        ChannelChecks.react,
+        request.log
+      );
+    } else if (!conv.memberIds.includes(currentUserId)) {
+      throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+    }
+
+    const msg = await fastify.repos.messages.getById(id, messageId);
+    if (!msg) {
+      throw new NotFoundError('message_not_found', 'Message not found');
+    }
+    if (msg.deleted) {
+      throw new AppError('message_deleted', 'Cannot react to a deleted message', 400);
+    }
+
+    let stickerMeta: { id: string; fileUrl: string; name: string } | undefined;
+    if (emoji.startsWith(STICKER_REACTION_PREFIX)) {
+      const sid = emoji.slice(STICKER_REACTION_PREFIX.length);
+      if (!sid) {
+        throw new AppError('invalid_payload', 'Invalid sticker reaction identifier', 400);
+      }
+      const st = await fetchAuthorizedSticker(
+        fastify.config.CORE_URL,
+        fastify.config.INTERNAL_TOKEN,
+        sid,
+        currentUserId,
+        true
+      );
+      stickerMeta = { id: st.id, fileUrl: st.fileUrl, name: st.name };
+    }
+
+    const rawSummaries = await fastify.repos.reactions.add(id, messageId, emoji, currentUserId);
+    const summaries = await hydrateReactionSummaries(
+      rawSummaries,
+      fastify.redis,
+      fastify.config.CORE_URL,
+      fastify.config.INTERNAL_TOKEN
+    );
+
+    const now = new Date();
+    const reactionPayload = {
+      conversationId: id,
+      messageId,
+      emoji,
+      userId: currentUserId,
+      createdAt: now.toISOString(),
+      ...(stickerMeta
+        ? {
+            stickerId: stickerMeta.id,
+            stickerUrl: stickerMeta.fileUrl,
+            stickerName: stickerMeta.name,
+          }
+        : {}),
+    };
+
+    try {
+      await fastify.redis.publish(
+        `ws:conv:${id}`,
+        JSON.stringify({
+          type: 'reaction.added',
+          payload: reactionPayload,
+        })
+      );
+    } catch (err: unknown) {
+      request.log.warn({ err: (err as Error).message }, 'Failed publishing reaction.added to ws:conv');
+    }
+
+    for (const mId of conv.memberIds) {
+      try {
+        await fastify.redis.publish(
+          `ws:user:${mId}`,
+          JSON.stringify({
+            type: 'reaction.added',
+            payload: reactionPayload,
+          })
+        );
+      } catch {
+        // Ignore
+      }
+    }
+
+    try {
+      await fastify.redis.xadd(
+        fastify.config.EVENTS_STREAM,
+        '*',
+        'type',
+        'chat.message.reaction.added',
+        'payload',
+        JSON.stringify(reactionPayload)
+      );
+    } catch (err: unknown) {
+      request.log.warn({ err: (err as Error).message }, 'Failed publishing chat.message.reaction.added to nebron.events');
+    }
+
+    return reply.status(200).send({ data: { reactions: summaries } });
+  };
+
+  const handleRemoveReaction = async (
+    request: any,
+    reply: any,
+    id: string,
+    messageId: string,
+    emojiToken: string
+  ) => {
+    if (!isValidUuid(id) || !isValidUuid(messageId)) {
+      throw new AppError('invalid_uuid', 'Invalid conversation id or message id', 400);
+    }
+
+    const emoji = emojiToken.trim();
+    if (!emoji || emoji.length > 80) {
+      throw new AppError('invalid_payload', 'Invalid emoji parameter', 400);
+    }
+
+    const conv = await fastify.repos.conversations.getById(id);
+    if (!conv) {
+      throw new NotFoundError('conversation_not_found', 'Conversation not found');
+    }
+
+    const currentUserId = request.user!.userId;
+    if (isSpaceConversationKind(conv.kind)) {
+      await checkChannelAccess(
+        fastify.redis,
+        fastify.config.SPACES_URL,
+        fastify.config.INTERNAL_TOKEN,
+        conv,
+        currentUserId,
+        ChannelChecks.view,
+        request.log
+      );
+    } else if (!conv.memberIds.includes(currentUserId)) {
+      throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+    }
+
+    const msg = await fastify.repos.messages.getById(id, messageId);
+    if (!msg) {
+      throw new NotFoundError('message_not_found', 'Message not found');
+    }
+    if (msg.deleted) {
+      throw new AppError('message_deleted', 'Cannot delete reaction from a deleted message', 400);
+    }
+
+    const rawSummaries = await fastify.repos.reactions.remove(id, messageId, emoji, currentUserId);
+    const summaries = await hydrateReactionSummaries(
+      rawSummaries,
+      fastify.redis,
+      fastify.config.CORE_URL,
+      fastify.config.INTERNAL_TOKEN
+    );
+
+    const reactionPayload = {
+      conversationId: id,
+      messageId,
+      emoji,
+      userId: currentUserId,
+    };
+
+    try {
+      await fastify.redis.publish(
+        `ws:conv:${id}`,
+        JSON.stringify({
+          type: 'reaction.removed',
+          payload: reactionPayload,
+        })
+      );
+    } catch (err: unknown) {
+      request.log.warn({ err: (err as Error).message }, 'Failed publishing reaction.removed to ws:conv');
+    }
+
+    for (const mId of conv.memberIds) {
+      try {
+        await fastify.redis.publish(
+          `ws:user:${mId}`,
+          JSON.stringify({
+            type: 'reaction.removed',
+            payload: reactionPayload,
+          })
+        );
+      } catch {
+        // Ignore
+      }
+    }
+
+    try {
+      await fastify.redis.xadd(
+        fastify.config.EVENTS_STREAM,
+        '*',
+        'type',
+        'chat.message.reaction.removed',
+        'payload',
+        JSON.stringify(reactionPayload)
+      );
+    } catch (err: unknown) {
+      request.log.warn({ err: (err as Error).message }, 'Failed publishing chat.message.reaction.removed to nebron.events');
+    }
+
+    return reply.status(200).send({ data: { reactions: summaries } });
+  };
+
+  // PUT /conversations/:id/messages/:messageId/reactions/sticker/:stickerId (60/min)
+  fastify.put(
+    '/conversations/:id/messages/:messageId/reactions/sticker/:stickerId',
+    {
+      preHandler: fastify.authenticate,
+      config: { rateLimit: { max: 60, timeWindow: 60000 } },
+    },
+    async (request, reply) => {
+      const parsed = stickerReactionParamsSchema.safeParse(request.params);
+      if (!parsed.success) {
+        throw new AppError('invalid_payload', parsed.error.message, 400);
+      }
+      const { id, messageId, stickerId } = parsed.data;
+      return handleAddReaction(
+        request,
+        reply,
+        id,
+        messageId,
+        `${STICKER_REACTION_PREFIX}${decodeURIComponent(stickerId)}`
+      );
+    }
+  );
+
+  // DELETE /conversations/:id/messages/:messageId/reactions/sticker/:stickerId (60/min)
+  fastify.delete(
+    '/conversations/:id/messages/:messageId/reactions/sticker/:stickerId',
+    {
+      preHandler: fastify.authenticate,
+      config: { rateLimit: { max: 60, timeWindow: 60000 } },
+    },
+    async (request, reply) => {
+      const parsed = stickerReactionParamsSchema.safeParse(request.params);
+      if (!parsed.success) {
+        throw new AppError('invalid_payload', parsed.error.message, 400);
+      }
+      const { id, messageId, stickerId } = parsed.data;
+      return handleRemoveReaction(
+        request,
+        reply,
+        id,
+        messageId,
+        `${STICKER_REACTION_PREFIX}${decodeURIComponent(stickerId)}`
+      );
+    }
+  );
+
   // PUT /conversations/:id/messages/:messageId/reactions/:emoji (60/min)
   fastify.put(
     '/conversations/:id/messages/:messageId/reactions/:emoji',
@@ -1751,97 +2338,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       if (!paramsResult.success) {
         throw new AppError('invalid_payload', paramsResult.error.message, 400);
       }
-
       const { id, messageId } = paramsResult.data;
-      if (!isValidUuid(id) || !isValidUuid(messageId)) {
-        throw new AppError('invalid_uuid', 'Invalid conversation id or message id', 400);
-      }
-
-      const emoji = decodeURIComponent(paramsResult.data.emoji).trim();
-      if (!emoji || emoji.length > 32) {
-        throw new AppError('invalid_payload', 'Invalid emoji parameter', 400);
-      }
-
-      const conv = await fastify.repos.conversations.getById(id);
-      if (!conv) {
-        throw new NotFoundError('conversation_not_found', 'Conversation not found');
-      }
-
-      const currentUserId = request.user!.userId;
-      if (isSpaceConversationKind(conv.kind)) {
-        await checkChannelAccess(
-          fastify.redis,
-          fastify.config.SPACES_URL,
-          fastify.config.INTERNAL_TOKEN,
-          conv,
-          currentUserId,
-          ChannelChecks.react,
-          request.log
-        );
-      } else if (!conv.memberIds.includes(currentUserId)) {
-        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
-      }
-
-      const msg = await fastify.repos.messages.getById(id, messageId);
-      if (!msg) {
-        throw new NotFoundError('message_not_found', 'Message not found');
-      }
-
-      if (msg.deleted) {
-        throw new AppError('message_deleted', 'Cannot react to a deleted message', 400);
-      }
-
-      const summaries = await fastify.repos.reactions.add(id, messageId, emoji, currentUserId);
-
-      const now = new Date();
-      const reactionPayload = {
-        conversationId: id,
-        messageId,
-        emoji,
-        userId: currentUserId,
-        createdAt: now.toISOString(),
-      };
-
-      try {
-        await fastify.redis.publish(
-          `ws:conv:${id}`,
-          JSON.stringify({
-            type: 'reaction.added',
-            payload: reactionPayload,
-          })
-        );
-      } catch (err: unknown) {
-        request.log.warn({ err: (err as Error).message }, 'Failed publishing reaction.added to ws:conv');
-      }
-
-      for (const mId of conv.memberIds) {
-        try {
-          await fastify.redis.publish(
-            `ws:user:${mId}`,
-            JSON.stringify({
-              type: 'reaction.added',
-              payload: reactionPayload,
-            })
-          );
-        } catch {
-          // Ignore
-        }
-      }
-
-      try {
-        await fastify.redis.xadd(
-          fastify.config.EVENTS_STREAM,
-          '*',
-          'type',
-          'chat.message.reaction.added',
-          'payload',
-          JSON.stringify(reactionPayload)
-        );
-      } catch (err: unknown) {
-        request.log.warn({ err: (err as Error).message }, 'Failed publishing chat.message.reaction.added to nebron.events');
-      }
-
-      return reply.status(200).send({ data: { reactions: summaries } });
+      return handleAddReaction(request, reply, id, messageId, decodeURIComponent(paramsResult.data.emoji));
     }
   );
 
@@ -1862,95 +2360,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       if (!paramsResult.success) {
         throw new AppError('invalid_payload', paramsResult.error.message, 400);
       }
-
       const { id, messageId } = paramsResult.data;
-      if (!isValidUuid(id) || !isValidUuid(messageId)) {
-        throw new AppError('invalid_uuid', 'Invalid conversation id or message id', 400);
-      }
-
-      const emoji = decodeURIComponent(paramsResult.data.emoji).trim();
-      if (!emoji || emoji.length > 32) {
-        throw new AppError('invalid_payload', 'Invalid emoji parameter', 400);
-      }
-
-      const conv = await fastify.repos.conversations.getById(id);
-      if (!conv) {
-        throw new NotFoundError('conversation_not_found', 'Conversation not found');
-      }
-
-      const currentUserId = request.user!.userId;
-      if (isSpaceConversationKind(conv.kind)) {
-        await checkChannelAccess(
-          fastify.redis,
-          fastify.config.SPACES_URL,
-          fastify.config.INTERNAL_TOKEN,
-          conv,
-          currentUserId,
-          ChannelChecks.view,
-          request.log
-        );
-      } else if (!conv.memberIds.includes(currentUserId)) {
-        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
-      }
-
-      const msg = await fastify.repos.messages.getById(id, messageId);
-      if (!msg) {
-        throw new NotFoundError('message_not_found', 'Message not found');
-      }
-
-      if (msg.deleted) {
-        throw new AppError('message_deleted', 'Cannot delete reaction from a deleted message', 400);
-      }
-
-      const summaries = await fastify.repos.reactions.remove(id, messageId, emoji, currentUserId);
-
-      const reactionPayload = {
-        conversationId: id,
-        messageId,
-        emoji,
-        userId: currentUserId,
-      };
-
-      try {
-        await fastify.redis.publish(
-          `ws:conv:${id}`,
-          JSON.stringify({
-            type: 'reaction.removed',
-            payload: reactionPayload,
-          })
-        );
-      } catch (err: unknown) {
-        request.log.warn({ err: (err as Error).message }, 'Failed publishing reaction.removed to ws:conv');
-      }
-
-      for (const mId of conv.memberIds) {
-        try {
-          await fastify.redis.publish(
-            `ws:user:${mId}`,
-            JSON.stringify({
-              type: 'reaction.removed',
-              payload: reactionPayload,
-            })
-          );
-        } catch {
-          // Ignore
-        }
-      }
-
-      try {
-        await fastify.redis.xadd(
-          fastify.config.EVENTS_STREAM,
-          '*',
-          'type',
-          'chat.message.reaction.removed',
-          'payload',
-          JSON.stringify(reactionPayload)
-        );
-      } catch (err: unknown) {
-        request.log.warn({ err: (err as Error).message }, 'Failed publishing chat.message.reaction.removed to nebron.events');
-      }
-
-      return reply.status(200).send({ data: { reactions: summaries } });
+      return handleRemoveReaction(request, reply, id, messageId, decodeURIComponent(paramsResult.data.emoji));
     }
   );
 
@@ -2002,7 +2413,13 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new NotFoundError('message_not_found', 'Message not found');
       }
 
-      const summaries = await fastify.repos.reactions.listForMessage(id, messageId, 50);
+      const rawSummaries = await fastify.repos.reactions.listForMessage(id, messageId, 50);
+      const summaries = await hydrateReactionSummaries(
+        rawSummaries,
+        fastify.redis,
+        fastify.config.CORE_URL,
+        fastify.config.INTERNAL_TOKEN
+      );
 
       return reply.status(200).send({ data: { reactions: summaries } });
     }
