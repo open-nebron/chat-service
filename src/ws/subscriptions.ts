@@ -12,6 +12,7 @@ export interface ExtendedWebSocket extends WebSocket {
   rateLimiter: SocketRateLimiter;
   typingTimers: Map<string, NodeJS.Timeout>;
   presenceTimer?: NodeJS.Timeout;
+  liveStreamIds?: Set<string>;
 }
 
 export class SubscriptionManager {
@@ -272,9 +273,12 @@ export class SubscriptionManager {
         }
       }
 
-      // 4. Block checking for new messages
-      if (cleanPayload.type === 'message.new') {
-        const senderId = cleanPayload.payload?.senderId;
+      // 4. Block checking for new messages & live chat messages
+      if (cleanPayload.type === 'message.new' || cleanPayload.type === 'live.chat') {
+        const senderId =
+          cleanPayload.type === 'live.chat'
+            ? cleanPayload.payload?.userId
+            : cleanPayload.payload?.senderId;
         const msgKind = cleanPayload.payload?.message?.kind;
         if (senderId && msgKind !== 'system' && senderId !== socket.userId) {
           const cached = socket.blockedPeers.get(senderId);
@@ -316,6 +320,21 @@ export class SubscriptionManager {
         // Socket send error, ignore
       }
     }
+  }
+
+  public hasUserSubscriptionOnChannel(
+    userId: string,
+    channel: string,
+    excludeSocket?: ExtendedWebSocket
+  ): boolean {
+    const sockets = this.channelSockets.get(channel);
+    if (!sockets) return false;
+    for (const s of sockets) {
+      if (s !== excludeSocket && s.userId === userId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public async close(): Promise<void> {

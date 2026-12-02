@@ -727,6 +727,55 @@ export class RedisStreamEventConsumer {
           break;
         }
 
+        case 'core.live.chat': {
+          if (this.redis) {
+            await this.redis
+              .publish(
+                `ws:live:${event.payload.streamId}`,
+                JSON.stringify({
+                  type: 'live.chat',
+                  payload: event.payload,
+                })
+              )
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case 'core.live.viewer_count': {
+          if (this.redis) {
+            await this.redis
+              .publish(
+                `ws:live:${event.payload.streamId}`,
+                JSON.stringify({
+                  type: 'live.viewer_count',
+                  payload: event.payload,
+                })
+              )
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case 'core.live.ended': {
+          if (this.redis) {
+            await this.redis
+              .publish(
+                `ws:live:${event.payload.streamId}`,
+                JSON.stringify({
+                  type: 'live.ended',
+                  payload: event.payload,
+                })
+              )
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case 'core.live.started':
+          // Direct ws:user notifications to followers are emitted by core-backend
+          break;
+
         default:
           // Unknown or unhandled event types: XACK and ignore
           break;
