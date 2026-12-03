@@ -219,6 +219,32 @@ export class RedisStreamEventConsumer {
         return;
       }
 
+      if (fields.type === 'keys.device_added' || fields.type === 'keys.device_removed') {
+        const wsType =
+          fields.type === 'keys.device_added' ? 'device_added' : 'device_removed';
+        const p = (payloadObj || {}) as { userId?: string; deviceId?: string };
+        if (p.userId && p.deviceId && this.repos) {
+          const userConvs = await this.repos.userConversations
+            .listForUser(p.userId, 200)
+            .catch(() => []);
+          await Promise.all(
+            userConvs.map((uc) =>
+              this.redis!
+                .publish(
+                  `ws:conv:${uc.conversationId}`,
+                  JSON.stringify({
+                    type: wsType,
+                    payload: p,
+                  })
+                )
+                .catch(() => {})
+            )
+          );
+        }
+        await this.ack(messageId);
+        return;
+      }
+
       event = parseEvent({
         type: fields.type,
         payload: payloadObj,

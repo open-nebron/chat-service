@@ -126,6 +126,7 @@ export async function runMigrations(
         pinned_by       uuid,
         encrypted       boolean,
         envelope        text,
+        envelopes       text,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -192,6 +193,12 @@ export async function runMigrations(
 
     try {
       await client.execute(`ALTER TABLE "${keyspace}".messages ADD envelope text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD envelopes text`);
     } catch {
       // Ignore if column already exists
     }

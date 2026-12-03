@@ -1835,6 +1835,7 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         .array(
           z.object({
             recipientUserId: z.string().min(1),
+            recipientDeviceId: z.string().min(1).optional(),
             envelope: z.object({
               type: z.union([z.number().int(), z.string()]),
               ciphertext: z.string().min(1),
@@ -1897,7 +1898,10 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         { type: number | string; ciphertext: string; senderDeviceId?: string }
       > = {};
       for (const item of envelopes) {
-        recipientEnvelopes[item.recipientUserId] = item.envelope;
+        const key = item.recipientDeviceId
+          ? `${item.recipientUserId}:${item.recipientDeviceId}`
+          : item.recipientUserId;
+        recipientEnvelopes[key] = item.envelope;
       }
 
       const record = await fastify.repos.senderKeys.upsert({
@@ -1941,6 +1945,7 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
                   senderId: currentUserId,
                   distributionId,
                   senderKeyId,
+                  ...(item.recipientDeviceId ? { recipientDeviceId: item.recipientDeviceId } : {}),
                   envelope: item.envelope,
                   createdAt: createdAtIso,
                 },
@@ -2008,6 +2013,7 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           senderId: item.senderId,
           distributionId: item.distributionId,
           senderKeyId: item.senderKeyId,
+          ...(item.recipientDeviceId ? { recipientDeviceId: item.recipientDeviceId } : {}),
           envelope: item.envelope,
           createdAt: item.createdAt.toISOString(),
         })),

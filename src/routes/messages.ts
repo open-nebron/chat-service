@@ -50,12 +50,21 @@ const messageEnvelopeSchema = z
   })
   .passthrough();
 
+const multiDeviceEnvelopeItemSchema = z
+  .object({
+    deviceId: z.string().min(1),
+    recipientUserId: z.string().optional(),
+    envelope: messageEnvelopeSchema,
+  })
+  .strict();
+
 const postMessageBodySchema = z
   .object({
     body: z.string().nullable().optional().default(''),
     encrypted: z.boolean().optional().default(false),
     group_encrypted: z.boolean().optional().default(false),
     envelope: messageEnvelopeSchema.optional(),
+    envelopes: z.array(multiDeviceEnvelopeItemSchema).min(1).max(64).optional(),
     replyToId: z.string().optional(),
     forwardOf: z
       .object({
@@ -322,6 +331,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             body: m.encrypted ? null : m.body,
             encrypted: Boolean(m.encrypted),
             ...(m.encrypted && m.envelope ? { envelope: m.envelope } : {}),
+            ...(m.encrypted && m.envelopes?.length ? { envelopes: m.envelopes } : {}),
             createdAt: m.createdAt.toISOString(),
             editedAt: m.editedAt ? m.editedAt.toISOString() : null,
             deleted: m.deleted,
@@ -423,6 +433,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       const isGroupEncrypted = Boolean(bodyResult.data.group_encrypted);
       const isEncrypted = Boolean(bodyResult.data.encrypted || isGroupEncrypted);
       const envelope = bodyResult.data.envelope;
+      const envelopes = bodyResult.data.envelopes;
       const rawBody = typeof bodyResult.data.body === 'string' ? bodyResult.data.body : '';
       const { replyToId, forwardOf } = bodyResult.data;
 
@@ -433,8 +444,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         );
       }
 
-      if (isEncrypted && !envelope) {
-        throw new AppError('invalid_payload', 'Encrypted message must provide envelope', 400);
+      if (isEncrypted && !envelope && (!envelopes || envelopes.length === 0)) {
+        throw new AppError('invalid_payload', 'Encrypted message must provide envelope or envelopes', 400);
       }
 
       if (replyToId) {
@@ -534,7 +545,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           senderId: currentUserId,
           body: isEncrypted ? null : sanitized,
           encrypted: isEncrypted,
-          envelope: isEncrypted ? envelope : null,
+          envelope: isEncrypted ? (envelope ?? envelopes?.[0]?.envelope ?? null) : null,
+          envelopes: isEncrypted ? (envelopes ?? null) : null,
           replyToId: replyToId || null,
           forwardedFromId: forwardOf ? forwardOf.messageId : null,
           forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -598,6 +610,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           body: isEncrypted ? null : message.body,
           encrypted: isEncrypted,
           ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
+          ...(isEncrypted && message.envelopes?.length ? { envelopes: message.envelopes } : {}),
           createdAt: message.createdAt.toISOString(),
           editedAt: message.editedAt ? message.editedAt.toISOString() : null,
           deleted: message.deleted,
@@ -730,7 +743,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         senderId: currentUserId,
         body: isEncrypted ? null : sanitized,
         encrypted: isEncrypted,
-        envelope: isEncrypted ? envelope : null,
+        envelope: isEncrypted ? (envelope ?? envelopes?.[0]?.envelope ?? null) : null,
+        envelopes: isEncrypted ? (envelopes ?? null) : null,
         replyToId: replyToId || null,
         forwardedFromId: forwardOf ? forwardOf.messageId : null,
         forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -848,6 +862,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         encrypted: isEncrypted,
         ...(isGroupEncrypted ? { group_encrypted: true } : {}),
         ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
+        ...(isEncrypted && message.envelopes?.length ? { envelopes: message.envelopes } : {}),
         createdAt: message.createdAt.toISOString(),
         editedAt: message.editedAt ? message.editedAt.toISOString() : null,
         deleted: message.deleted,

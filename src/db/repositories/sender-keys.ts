@@ -96,6 +96,7 @@ export class SenderKeysRepository {
       senderId: string;
       distributionId: string;
       senderKeyId: string;
+      recipientDeviceId?: string;
       envelope: PairwiseKeyEnvelope;
       createdAt: Date;
     }>
@@ -106,21 +107,28 @@ export class SenderKeysRepository {
       senderId: string;
       distributionId: string;
       senderKeyId: string;
+      recipientDeviceId?: string;
       envelope: PairwiseKeyEnvelope;
       createdAt: Date;
     }> = [];
 
+    const prefix = `${recipientUserId}:`;
     for (const entry of entries) {
-      const env = entry.recipientEnvelopes[recipientUserId];
-      if (env) {
-        out.push({
-          conversationId: entry.conversationId,
-          senderId: entry.userId,
-          distributionId: entry.distributionId,
-          senderKeyId: entry.senderKeyId,
-          envelope: env,
-          createdAt: entry.createdAt,
-        });
+      for (const [key, env] of Object.entries(entry.recipientEnvelopes)) {
+        if (key === recipientUserId || key.startsWith(prefix)) {
+          const recipientDeviceId = key.startsWith(prefix)
+            ? key.slice(prefix.length)
+            : undefined;
+          out.push({
+            conversationId: entry.conversationId,
+            senderId: entry.userId,
+            distributionId: entry.distributionId,
+            senderKeyId: entry.senderKeyId,
+            ...(recipientDeviceId ? { recipientDeviceId } : {}),
+            envelope: env,
+            createdAt: entry.createdAt,
+          });
+        }
       }
     }
 

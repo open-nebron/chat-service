@@ -6,7 +6,14 @@ export interface MessageEnvelope {
   type: number | string;
   ciphertext: string;
   senderDeviceId?: string;
+  distributionId?: string;
   iv?: string;
+}
+
+export interface MultiDeviceEnvelopeEntry {
+  deviceId: string;
+  recipientUserId?: string;
+  envelope: MessageEnvelope;
 }
 
 export interface Message {
@@ -28,6 +35,7 @@ export interface Message {
   pinnedBy?: string | null;
   encrypted?: boolean;
   envelope?: MessageEnvelope | null;
+  envelopes?: MultiDeviceEnvelopeEntry[] | null;
 }
 
 export interface InsertMessageParams {
@@ -42,6 +50,7 @@ export interface InsertMessageParams {
   mentions?: string[];
   encrypted?: boolean;
   envelope?: MessageEnvelope | null;
+  envelopes?: MultiDeviceEnvelopeEntry[] | null;
 }
 
 export interface MentionIndexRow {
@@ -85,11 +94,19 @@ export class MessagesRepository {
     const senderUuid = params.senderId ? toCassandraUuid(params.senderId) : null;
     const isEncrypted = Boolean(params.encrypted);
     const storedBody = isEncrypted ? null : (params.body ?? '');
-    const storedEnvelopeJson =
-      isEncrypted && params.envelope ? JSON.stringify(params.envelope) : null;
+    const storedEnvelopes =
+      isEncrypted && Array.isArray(params.envelopes) && params.envelopes.length > 0
+        ? params.envelopes
+        : null;
+    const primaryEnvelope =
+      isEncrypted
+        ? (params.envelope ?? storedEnvelopes?.[0]?.envelope ?? null)
+        : null;
+    const storedEnvelopeJson = primaryEnvelope ? JSON.stringify(primaryEnvelope) : null;
+    const storedEnvelopesJson = storedEnvelopes ? JSON.stringify(storedEnvelopes) : null;
 
     await this.client.execute(
-      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         convUuid,
         messageId,
@@ -109,6 +126,7 @@ export class MessagesRepository {
         null,
         isEncrypted,
         storedEnvelopeJson,
+        storedEnvelopesJson,
       ],
       { prepare: true }
     );
@@ -143,7 +161,8 @@ export class MessagesRepository {
       pinnedAt: null,
       pinnedBy: null,
       encrypted: isEncrypted,
-      envelope: isEncrypted ? (params.envelope ?? null) : null,
+      envelope: primaryEnvelope,
+      envelopes: storedEnvelopes,
     };
   }
 
@@ -157,7 +176,7 @@ export class MessagesRepository {
 
     if (before) {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
       params = [
         cassandra.types.Uuid.fromString(conversationId),
         cassandra.types.TimeUuid.fromString(before),
@@ -165,7 +184,7 @@ export class MessagesRepository {
       ];
     } else {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope FROM messages WHERE conversation_id = ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes FROM messages WHERE conversation_id = ? LIMIT ?';
       params = [cassandra.types.Uuid.fromString(conversationId), limit];
     }
 
@@ -184,6 +203,15 @@ export class MessagesRepository {
         parsedEnvelope = null;
       }
     }
+    let parsedEnvelopes: MultiDeviceEnvelopeEntry[] | null = null;
+    if (isEncrypted && typeof row.envelopes === 'string' && row.envelopes.length > 0) {
+      try {
+        const arr = JSON.parse(row.envelopes);
+        if (Array.isArray(arr)) parsedEnvelopes = arr as MultiDeviceEnvelopeEntry[];
+      } catch {
+        parsedEnvelopes = null;
+      }
+    }
     return {
       id: row.message_id.toString(),
       conversationId: row.conversation_id.toString(),
@@ -195,7 +223,7 @@ export class MessagesRepository {
       deleted: row.deleted,
       replyToId: row.reply_to_id ? row.reply_to_id.toString() : null,
       forwardedFromId: row.forwarded_from_id ? row.forwarded_from_id.toString() : null,
-      forwardedFromSenderId: row.forwarded_from_sender_id ? fromCassandraUuid(row.forwarded_from_sender_id) : null,
+      forwardedFromSenderId: row.forwardedFromSenderId ? fromCassandraUuid(row.forwarded_from_sender_id) : (row.forwarded_from_sender_id ? fromCassandraUuid(row.forwarded_from_sender_id) : null),
       forwardedFromConversationId: row.forwarded_from_conversation_id ? row.forwarded_from_conversation_id.toString() : null,
       kind: row.kind || null,
       mentions: Array.isArray(row.mentions) ? row.mentions.map(fromCassandraUuid) : [],
@@ -203,6 +231,7 @@ export class MessagesRepository {
       pinnedBy: row.pinned_by ? fromCassandraUuid(row.pinned_by) : null,
       encrypted: isEncrypted,
       envelope: parsedEnvelope,
+      envelopes: parsedEnvelopes,
     };
   }
 
@@ -211,7 +240,7 @@ export class MessagesRepository {
       const convUuid = cassandra.types.Uuid.fromString(conversationId);
       const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
       const result = await this.client.execute(
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope FROM messages WHERE conversation_id = ? AND message_id = ?',
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes FROM messages WHERE conversation_id = ? AND message_id = ?',
         [convUuid, msgUuid],
         { prepare: true }
       );
@@ -231,7 +260,7 @@ export class MessagesRepository {
     try {
       const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
       const result = await this.client.execute(
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope FROM messages WHERE message_id = ? LIMIT 1 ALLOW FILTERING',
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes FROM messages WHERE message_id = ? LIMIT 1 ALLOW FILTERING',
         [msgUuid],
         { prepare: true }
       );

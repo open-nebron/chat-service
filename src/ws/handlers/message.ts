@@ -27,6 +27,16 @@ export interface MessageSendIn {
       senderDeviceId?: string;
       iv?: string;
     };
+    envelopes?: Array<{
+      deviceId: string;
+      recipientUserId?: string;
+      envelope: {
+        type: number | string;
+        ciphertext: string;
+        senderDeviceId?: string;
+        iv?: string;
+      };
+    }>;
     clientId?: string;
     replyToId?: string;
     forwardOf?: {
@@ -66,7 +76,7 @@ export async function handleMessageSend(
     return;
   }
 
-  const { conversationId, body, encrypted, group_encrypted, envelope, clientId, replyToId, forwardOf } =
+  const { conversationId, body, encrypted, group_encrypted, envelope, envelopes, clientId, replyToId, forwardOf } =
     message.payload || {};
   const isGroupEncrypted = Boolean(group_encrypted);
   const isEncrypted = Boolean(encrypted || isGroupEncrypted);
@@ -278,20 +288,34 @@ export async function handleMessageSend(
     return;
   }
 
-  if (
-    isEncrypted &&
-    (!envelope ||
-      typeof envelope !== 'object' ||
-      typeof envelope.ciphertext !== 'string' ||
-      envelope.ciphertext.length === 0 ||
-      envelope.type === undefined)
-  ) {
+  const hasSingleEnvelope =
+    Boolean(
+      envelope &&
+        typeof envelope === 'object' &&
+        typeof envelope.ciphertext === 'string' &&
+        envelope.ciphertext.length > 0 &&
+        envelope.type !== undefined
+    );
+  const validEnvelopes = Array.isArray(envelopes)
+    ? envelopes.filter(
+        (item) =>
+          item &&
+          typeof item.deviceId === 'string' &&
+          item.deviceId.length > 0 &&
+          item.envelope &&
+          typeof item.envelope.ciphertext === 'string' &&
+          item.envelope.ciphertext.length > 0 &&
+          item.envelope.type !== undefined
+      )
+    : [];
+
+  if (isEncrypted && !hasSingleEnvelope && validEnvelopes.length === 0) {
     socket.send(
       JSON.stringify({
         type: 'error',
         payload: {
           code: 'invalid_payload',
-          message: 'Encrypted message must include valid envelope',
+          message: 'Encrypted message must include valid envelope or envelopes',
         },
         ...(ackId !== undefined ? { ackId } : {}),
       })
@@ -458,7 +482,8 @@ export async function handleMessageSend(
       senderId: socket.userId,
       body: isEncrypted ? null : sanitized,
       encrypted: isEncrypted,
-      envelope: isEncrypted ? envelope : null,
+      envelope: isEncrypted ? (hasSingleEnvelope ? envelope : validEnvelopes[0]?.envelope ?? null) : null,
+      envelopes: isEncrypted && validEnvelopes.length > 0 ? validEnvelopes : null,
       replyToId: replyToId || null,
       forwardedFromId: forwardOf ? forwardOf.messageId : null,
       forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -522,6 +547,7 @@ export async function handleMessageSend(
       body: isEncrypted ? null : messageRecord.body,
       encrypted: isEncrypted,
       ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
+      ...(isEncrypted && messageRecord.envelopes?.length ? { envelopes: messageRecord.envelopes } : {}),
       createdAt: messageRecord.createdAt.toISOString(),
       editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,
       deleted: messageRecord.deleted,
@@ -587,6 +613,7 @@ export async function handleMessageSend(
                 body: existing.encrypted ? null : existing.body,
                 encrypted: Boolean(existing.encrypted),
                 ...(existing.encrypted && existing.envelope ? { envelope: existing.envelope } : {}),
+                ...(existing.encrypted && existing.envelopes?.length ? { envelopes: existing.envelopes } : {}),
                 createdAt: existing.createdAt.toISOString(),
                 editedAt: existing.editedAt ? existing.editedAt.toISOString() : null,
                 deleted: existing.deleted,
@@ -690,7 +717,8 @@ export async function handleMessageSend(
     senderId: socket.userId,
     body: isEncrypted ? null : sanitized,
     encrypted: isEncrypted,
-    envelope: isEncrypted ? envelope : null,
+    envelope: isEncrypted ? (hasSingleEnvelope ? envelope : validEnvelopes[0]?.envelope ?? null) : null,
+    envelopes: isEncrypted && validEnvelopes.length > 0 ? validEnvelopes : null,
     replyToId: replyToId || null,
     forwardedFromId: forwardOf ? forwardOf.messageId : null,
     forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -802,6 +830,7 @@ export async function handleMessageSend(
     encrypted: isEncrypted,
     ...(isGroupEncrypted ? { group_encrypted: true } : {}),
     ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
+    ...(isEncrypted && messageRecord.envelopes?.length ? { envelopes: messageRecord.envelopes } : {}),
     createdAt: messageRecord.createdAt.toISOString(),
     editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,
     deleted: messageRecord.deleted,
