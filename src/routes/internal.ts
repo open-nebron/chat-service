@@ -14,6 +14,7 @@ const createChannelBodySchema = z
     spaceId: z.string().min(1),
     channelId: z.string().min(1),
     name: z.string().min(1).max(100),
+    encryptionLocked: z.boolean().optional().default(false),
   })
   .strict();
 
@@ -122,6 +123,92 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       conversationId: conv.id,
       data: conv,
     });
+  });
+
+  // POST /internal/spaces/:spaceId/encryption - toggle encryption lock across all text channels of a Space
+  fastify.post('/internal/spaces/:spaceId/encryption', async (request, reply) => {
+    const { spaceId } = request.params as { spaceId: string };
+    const body = z.object({ enabled: z.boolean() }).safeParse(request.body);
+    if (!body.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: body.error.message },
+      });
+    }
+
+    const enabled = body.data.enabled;
+    const convs = await fastify.repos.conversations.listBySpaceId(spaceId);
+    const updatedIds: string[] = [];
+
+    for (const c of convs) {
+      await fastify.repos.conversations.setEncryptionLocked(c.id, enabled);
+      await fastify.repos.senderKeys.deleteAllForConversation(c.id);
+      updatedIds.push(c.id);
+      await fastify.redis
+        .publish(
+          `ws:conv:${c.id}`,
+          JSON.stringify({
+            type: 'conversation.encryption_locked',
+            payload: {
+              conversationId: c.id,
+              spaceId,
+              encryption_locked: enabled,
+              encryptionLocked: enabled,
+            },
+          })
+        )
+        .catch(() => undefined);
+    }
+
+    return reply.status(200).send({
+      spaceId,
+      enabled,
+      updatedConversationIds: updatedIds,
+    });
+  });
+
+  // POST /internal/spaces/:spaceId/rotation-required - notify Space channel members to rotate sender keys
+  fastify.post('/internal/spaces/:spaceId/rotation-required', async (request, reply) => {
+    const { spaceId } = request.params as { spaceId: string };
+    const body = z
+      .object({
+        reason: z.enum(['member_added', 'member_removed', 'space_toggle']),
+        userId: z.string().optional(),
+      })
+      .safeParse(request.body);
+    if (!body.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: body.error.message },
+      });
+    }
+
+    const convs = await fastify.repos.conversations.listBySpaceId(spaceId);
+    const nowIso = new Date().toISOString();
+    let notified = 0;
+
+    for (const c of convs) {
+      if (!c.encryptionLocked) continue;
+      if (body.data.reason === 'member_removed' && body.data.userId) {
+        await fastify.repos.senderKeys.deleteForSender(c.id, body.data.userId);
+      }
+      notified++;
+      await fastify.redis
+        .publish(
+          `ws:conv:${c.id}`,
+          JSON.stringify({
+            type: 'conversation.sender_key_rotation_required',
+            payload: {
+              conversationId: c.id,
+              spaceId,
+              reason: body.data.reason,
+              userId: body.data.userId,
+              at: nowIso,
+            },
+          })
+        )
+        .catch(() => undefined);
+    }
+
+    return reply.status(200).send({ spaceId, notified });
   });
 
   // GET /internal/analytics/messages?since=&until=

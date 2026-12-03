@@ -20,6 +20,7 @@ export interface MessageSendIn {
     conversationId: string;
     body?: string | null;
     encrypted?: boolean;
+    group_encrypted?: boolean;
     envelope?: {
       type: number | string;
       ciphertext: string;
@@ -65,9 +66,10 @@ export async function handleMessageSend(
     return;
   }
 
-  const { conversationId, body, encrypted, envelope, clientId, replyToId, forwardOf } =
+  const { conversationId, body, encrypted, group_encrypted, envelope, clientId, replyToId, forwardOf } =
     message.payload || {};
-  const isEncrypted = Boolean(encrypted);
+  const isGroupEncrypted = Boolean(group_encrypted);
+  const isEncrypted = Boolean(encrypted || isGroupEncrypted);
 
   if (!conversationId || !isValidUuid(conversationId)) {
     socket.send(
@@ -798,6 +800,7 @@ export async function handleMessageSend(
     senderId: messageRecord.senderId,
     body: isEncrypted ? null : messageRecord.body,
     encrypted: isEncrypted,
+    ...(isGroupEncrypted ? { group_encrypted: true } : {}),
     ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
     createdAt: messageRecord.createdAt.toISOString(),
     editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,

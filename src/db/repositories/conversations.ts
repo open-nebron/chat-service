@@ -158,6 +158,7 @@ export class ConversationsRepository {
     spaceId: string;
     channelId: string;
     name: string;
+    encryptionLocked?: boolean;
   }): Promise<Conversation> {
     const id = uuidv5(
       `nebron:space-channel:${params.spaceId}:${params.channelId}`,
@@ -169,8 +170,9 @@ export class ConversationsRepository {
     }
 
     const now = new Date();
+    const isLocked = Boolean(params.encryptionLocked);
     await this.client.execute(
-      'INSERT INTO conversations (id, kind, created_at, created_by, name, owner_id, member_count, member_ids, space_id, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO conversations (id, kind, created_at, created_by, name, owner_id, member_count, member_ids, space_id, channel_id, encryption_locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         cassandra.types.Uuid.fromString(id),
         'channel',
@@ -182,6 +184,7 @@ export class ConversationsRepository {
         [],
         params.spaceId,
         params.channelId,
+        isLocked,
       ],
       { prepare: true }
     );
@@ -197,6 +200,7 @@ export class ConversationsRepository {
       memberIds: [],
       spaceId: params.spaceId,
       channelId: params.channelId,
+      encryptionLocked: isLocked,
     };
   }
 
@@ -206,13 +210,15 @@ export class ConversationsRepository {
     channelId: string | null;
     createdBy: string;
     name: string | null;
+    encryptionLocked?: boolean;
   }): Promise<Conversation> {
     const id = params.id || crypto.randomUUID();
     const now = new Date();
     const creatorUuid = toCassandraUuid(params.createdBy);
+    const isLocked = Boolean(params.encryptionLocked);
 
     await this.client.execute(
-      'INSERT INTO conversations (id, kind, created_at, created_by, name, owner_id, member_count, member_ids, space_id, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO conversations (id, kind, created_at, created_by, name, owner_id, member_count, member_ids, space_id, channel_id, encryption_locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         cassandra.types.Uuid.fromString(id),
         'thread',
@@ -224,6 +230,7 @@ export class ConversationsRepository {
         [],
         params.spaceId,
         params.channelId,
+        isLocked,
       ],
       { prepare: true }
     );
@@ -336,6 +343,34 @@ export class ConversationsRepository {
       [locked, cassandra.types.Uuid.fromString(conversationId)],
       { prepare: true }
     );
+  }
+
+  async listBySpaceId(spaceId: string): Promise<Conversation[]> {
+    const res = await this.client.execute(
+      'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, space_id, channel_id, encryption_locked FROM conversations'
+    );
+    const matching: Conversation[] = [];
+    for (const row of res.rows) {
+      if (String(row.space_id || '') !== spaceId) continue;
+      const memberIds = Array.isArray(row.member_ids)
+        ? row.member_ids.map((m: any) => fromCassandraUuid(m))
+        : [];
+      matching.push({
+        id: row.id.toString(),
+        kind: row.kind,
+        createdAt: row.created_at,
+        createdBy: row.created_by ? fromCassandraUuid(row.created_by) : null,
+        name: row.name ?? null,
+        ownerId: row.owner_id ? fromCassandraUuid(row.owner_id) : null,
+        memberCount: row.member_count !== undefined && row.member_count !== null ? Number(row.member_count) : memberIds.length,
+        memberIds,
+        requestState: (row.request_state as RequestState) ?? null,
+        spaceId: row.space_id ?? null,
+        channelId: row.channel_id ?? null,
+        encryptionLocked: Boolean(row.encryption_locked),
+      });
+    }
+    return matching;
   }
 
   async listPendingRequestsForRecipient(recipientId: string): Promise<Conversation[]> {

@@ -358,6 +358,19 @@ export async function runMigrations(
       // Ignore if index already exists
     }
 
+    // 8. group_sender_key_distributions table (E2E-4 group & space channel sender keys)
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS "${keyspace}".group_sender_key_distributions (
+        conversation_id     uuid,
+        user_id             uuid,
+        distribution_id     text,
+        sender_key_id       text,
+        recipient_envelopes text,
+        created_at          timestamp,
+        PRIMARY KEY ((conversation_id), user_id, distribution_id)
+      )
+    `);
+
     log.info('schema migrated');
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);

@@ -4,7 +4,12 @@ import { z } from 'zod';
 import { isValidUuid, getDirectConversationId } from '../lib/conversation-id.js';
 import { AppError, ForbiddenError, NotFoundError } from '../lib/errors.js';
 import { getMessageRequestPolicy } from '../lib/policy-check.js';
-import { getSpaceChannelPermissions } from '../lib/space-permissions.js';
+import {
+  ChannelChecks,
+  checkChannelAccess,
+  getSpaceChannelPermissions,
+  isSpaceConversationKind,
+} from '../lib/space-permissions.js';
 import { capture } from '../lib/analytics.js';
 
 function sanitizeGroupName(name: unknown): string {
@@ -600,6 +605,25 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         capture(currentUserId, 'group_member_added', { conversationId: id, memberId: mId });
       }
 
+      if (conv.encryptionLocked) {
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${id}`,
+            JSON.stringify({
+              type: 'conversation.sender_key_rotation_required',
+              payload: {
+                conversationId: id,
+                reason: 'member_added',
+                userIds: addedList,
+                at: nowIso,
+              },
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
+
       return reply.status(200).send({
         data: {
           conversationId: id,
@@ -669,6 +693,7 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
       await fastify.repos.userConversations.remove(id, userId);
       await fastify.repos.conversations.removeMemberId(id, userId);
       await fastify.repos.conversations.incrementMemberCount(id, -1);
+      await fastify.repos.senderKeys.deleteForSender(id, userId);
 
       const nowIso = new Date().toISOString();
       let newOwnerId: string | undefined;
@@ -749,6 +774,25 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         );
       } catch {
         // Ignore
+      }
+
+      if (conv.encryptionLocked) {
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${id}`,
+            JSON.stringify({
+              type: 'conversation.sender_key_rotation_required',
+              payload: {
+                conversationId: id,
+                reason: 'member_removed',
+                removedUserId: userId,
+                at: nowIso,
+              },
+            })
+          );
+        } catch {
+          // Ignore
+        }
       }
 
       return reply.status(204).send();
@@ -1693,7 +1737,32 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         // Ignore
       }
 
-      return reply.status(200).send({ data: updatedConv });
+      if (conv.encryptionLocked) {
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${conv.id}`,
+            JSON.stringify({
+              type: 'conversation.sender_key_rotation_required',
+              payload: {
+                conversationId: conv.id,
+                reason: 'member_added',
+                userIds: [currentUserId],
+                at: nowIso,
+              },
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
+
+      return reply.status(200).send({
+        data: {
+          ...updatedConv,
+          encryption_locked: Boolean(conv.encryptionLocked),
+          encryptionLocked: Boolean(conv.encryptionLocked),
+        },
+      });
     }
   );
 
@@ -1754,6 +1823,194 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           encryption_locked: true,
           encryptionLocked: true,
         },
+      });
+    }
+  );
+
+  const publishSenderKeysSchema = z
+    .object({
+      distributionId: z.string().min(1),
+      senderKeyId: z.string().optional(),
+      envelopes: z
+        .array(
+          z.object({
+            recipientUserId: z.string().min(1),
+            envelope: z.object({
+              type: z.union([z.number().int(), z.string()]),
+              ciphertext: z.string().min(1),
+              senderDeviceId: z.string().optional(),
+            }),
+          })
+        )
+        .min(0)
+        .max(200),
+    })
+    .strict();
+
+  // POST /conversations/:id/sender-keys — store and fan out pairwise-encrypted sender key distributions
+  fastify.post(
+    '/conversations/:id/sender-keys',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      if (!isValidUuid(id)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation id', 400);
+      }
+
+      const parsed = publishSenderKeysSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw new AppError('invalid_payload', parsed.error.message, 400);
+      }
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      if (isSpaceConversationKind(conv.kind)) {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.send,
+          request.log
+        );
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      }
+
+      const { distributionId, envelopes } = parsed.data;
+      const senderKeyId = parsed.data.senderKeyId || distributionId;
+      const recipientEnvelopes: Record<
+        string,
+        { type: number | string; ciphertext: string; senderDeviceId?: string }
+      > = {};
+      for (const item of envelopes) {
+        recipientEnvelopes[item.recipientUserId] = item.envelope;
+      }
+
+      const record = await fastify.repos.senderKeys.upsert({
+        conversationId: id,
+        userId: currentUserId,
+        distributionId,
+        senderKeyId,
+        recipientEnvelopes,
+      });
+
+      if (conv.kind === 'group' && !conv.encryptionLocked) {
+        await fastify.repos.conversations.setEncryptionLocked(id, true);
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${id}`,
+            JSON.stringify({
+              type: 'conversation.encryption_locked',
+              payload: {
+                conversationId: id,
+                encryption_locked: true,
+                encryptionLocked: true,
+                lockedBy: currentUserId,
+              },
+            })
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const createdAtIso = record.createdAt.toISOString();
+      await Promise.all(
+        envelopes.map((item) =>
+          fastify.redis
+            .publish(
+              `ws:user:${item.recipientUserId}`,
+              JSON.stringify({
+                type: 'sender_key_dist',
+                payload: {
+                  conversationId: id,
+                  senderId: currentUserId,
+                  distributionId,
+                  senderKeyId,
+                  envelope: item.envelope,
+                  createdAt: createdAtIso,
+                },
+              })
+            )
+            .catch(() => undefined)
+        )
+      );
+
+      return reply.status(201).send({
+        data: {
+          conversationId: id,
+          senderId: currentUserId,
+          distributionId,
+          senderKeyId,
+          recipientCount: envelopes.length,
+          createdAt: createdAtIso,
+        },
+      });
+    }
+  );
+
+  // GET /conversations/:id/sender-keys — retrieve pairwise sender key distributions addressed to caller
+  fastify.get(
+    '/conversations/:id/sender-keys',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 120,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      if (!isValidUuid(id)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation id', 400);
+      }
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      if (isSpaceConversationKind(conv.kind)) {
+        await checkChannelAccess(
+          fastify.redis,
+          fastify.config.SPACES_URL,
+          fastify.config.INTERNAL_TOKEN,
+          conv,
+          currentUserId,
+          ChannelChecks.viewAndHistory,
+          request.log
+        );
+      } else if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      }
+
+      const items = await fastify.repos.senderKeys.listForRecipient(id, currentUserId);
+      return reply.status(200).send({
+        data: items.map((item) => ({
+          conversationId: item.conversationId,
+          senderId: item.senderId,
+          distributionId: item.distributionId,
+          senderKeyId: item.senderKeyId,
+          envelope: item.envelope,
+          createdAt: item.createdAt.toISOString(),
+        })),
       });
     }
   );

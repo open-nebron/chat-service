@@ -54,6 +54,7 @@ const postMessageBodySchema = z
   .object({
     body: z.string().nullable().optional().default(''),
     encrypted: z.boolean().optional().default(false),
+    group_encrypted: z.boolean().optional().default(false),
     envelope: messageEnvelopeSchema.optional(),
     replyToId: z.string().optional(),
     forwardOf: z
@@ -419,7 +420,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
       }
 
-      const isEncrypted = Boolean(bodyResult.data.encrypted);
+      const isGroupEncrypted = Boolean(bodyResult.data.group_encrypted);
+      const isEncrypted = Boolean(bodyResult.data.encrypted || isGroupEncrypted);
       const envelope = bodyResult.data.envelope;
       const rawBody = typeof bodyResult.data.body === 'string' ? bodyResult.data.body : '';
       const { replyToId, forwardOf } = bodyResult.data;
@@ -844,6 +846,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         senderId: message.senderId,
         body: isEncrypted ? null : message.body,
         encrypted: isEncrypted,
+        ...(isGroupEncrypted ? { group_encrypted: true } : {}),
         ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
         createdAt: message.createdAt.toISOString(),
         editedAt: message.editedAt ? message.editedAt.toISOString() : null,
