@@ -356,14 +356,21 @@ const plugin: FastifyPluginAsync = async (fastify) => {
           case 'live.heart': {
             const streamId = parsed?.payload?.streamId;
             if (typeof streamId === 'string' && streamId.trim()) {
+              const cleanId = streamId.trim();
               const count = Math.min(Math.max(Number(parsed?.payload?.count) || 1, 1), 20);
+              const pipeline = fastify.redis.pipeline();
+              pipeline.incrby(`live:hearts:${cleanId}`, count);
+              pipeline.expire(`live:hearts:${cleanId}`, 86400);
+              pipeline.zincrby(`live:heart_senders:${cleanId}`, count, socket.userId);
+              pipeline.expire(`live:heart_senders:${cleanId}`, 86400);
+              await pipeline.exec().catch(() => {});
               await fastify.redis
                 .publish(
-                  `ws:live:${streamId.trim()}`,
+                  `ws:live:${cleanId}`,
                   JSON.stringify({
                     type: 'live.heart',
                     payload: {
-                      streamId: streamId.trim(),
+                      streamId: cleanId,
                       userId: socket.userId,
                       count,
                       at: new Date().toISOString(),
