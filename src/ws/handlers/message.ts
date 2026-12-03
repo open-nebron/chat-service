@@ -18,7 +18,14 @@ export interface MessageSendIn {
   type: 'message.send';
   payload: {
     conversationId: string;
-    body?: string;
+    body?: string | null;
+    encrypted?: boolean;
+    envelope?: {
+      type: number | string;
+      ciphertext: string;
+      senderDeviceId?: string;
+      iv?: string;
+    };
     clientId?: string;
     replyToId?: string;
     forwardOf?: {
@@ -58,7 +65,9 @@ export async function handleMessageSend(
     return;
   }
 
-  const { conversationId, body, clientId, replyToId, forwardOf } = message.payload || {};
+  const { conversationId, body, encrypted, envelope, clientId, replyToId, forwardOf } =
+    message.payload || {};
+  const isEncrypted = Boolean(encrypted);
 
   if (!conversationId || !isValidUuid(conversationId)) {
     socket.send(
@@ -253,8 +262,43 @@ export async function handleMessageSend(
     forwardSenderId = forwardOf.senderId || srcMsg.senderId;
   }
 
+  if (conv.encryptionLocked && !isEncrypted) {
+    socket.send(
+      JSON.stringify({
+        type: 'error',
+        payload: {
+          code: 'encryption_required',
+          message: 'This conversation is end-to-end encrypted. Plaintext messages are not allowed.',
+        },
+        ...(ackId !== undefined ? { ackId } : {}),
+      })
+    );
+    return;
+  }
+
+  if (
+    isEncrypted &&
+    (!envelope ||
+      typeof envelope !== 'object' ||
+      typeof envelope.ciphertext !== 'string' ||
+      envelope.ciphertext.length === 0 ||
+      envelope.type === undefined)
+  ) {
+    socket.send(
+      JSON.stringify({
+        type: 'error',
+        payload: {
+          code: 'invalid_payload',
+          message: 'Encrypted message must include valid envelope',
+        },
+        ...(ackId !== undefined ? { ackId } : {}),
+      })
+    );
+    return;
+  }
+
   const rawBody = typeof body === 'string' ? body : '';
-  if (rawBody.includes('\u0000')) {
+  if (!isEncrypted && rawBody.includes('\u0000')) {
     socket.send(
       JSON.stringify({
         type: 'error',
@@ -266,12 +310,14 @@ export async function handleMessageSend(
   }
 
   // Strip control characters except newline and tab
-  const sanitized = rawBody
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    .trim();
+  const sanitized = isEncrypted
+    ? ''
+    : rawBody
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .trim();
 
-  if (!forwardOf && sanitized.length === 0) {
+  if (!isEncrypted && !forwardOf && sanitized.length === 0) {
     socket.send(
       JSON.stringify({
         type: 'error',
@@ -282,7 +328,7 @@ export async function handleMessageSend(
     return;
   }
 
-  if (sanitized.length > 4000) {
+  if (!isEncrypted && sanitized.length > 4000) {
     socket.send(
       JSON.stringify({
         type: 'error',
@@ -382,17 +428,35 @@ export async function handleMessageSend(
   }
 
   if (conv.requestState === 'pending') {
-    const { userIds: mentionUserIds } = await parseMentions(sanitized, {
-      redis: fastify.redis,
-      coreUrl: fastify.config.CORE_URL,
-      internalToken: fastify.config.INTERNAL_TOKEN,
-      log: fastify.log,
-    });
+    if (isEncrypted && !conv.encryptionLocked) {
+      await fastify.repos.conversations.setEncryptionLocked(conversationId, true);
+      conv.encryptionLocked = true;
+      await fastify.redis
+        .publish(
+          `ws:conv:${conversationId}`,
+          JSON.stringify({
+            type: 'conversation.encryption_locked',
+            payload: { conversationId, encryption_locked: true, encryptionLocked: true },
+          })
+        )
+        .catch(() => undefined);
+    }
+
+    const { userIds: mentionUserIds } = isEncrypted
+      ? { userIds: [] }
+      : await parseMentions(sanitized, {
+          redis: fastify.redis,
+          coreUrl: fastify.config.CORE_URL,
+          internalToken: fastify.config.INTERNAL_TOKEN,
+          log: fastify.log,
+        });
 
     const messageRecord = await fastify.repos.messages.insert({
       conversationId,
       senderId: socket.userId,
-      body: sanitized,
+      body: isEncrypted ? null : sanitized,
+      encrypted: isEncrypted,
+      envelope: isEncrypted ? envelope : null,
       replyToId: replyToId || null,
       forwardedFromId: forwardOf ? forwardOf.messageId : null,
       forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -402,16 +466,18 @@ export async function handleMessageSend(
 
     await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
-    try {
-      await fastify.search.indexMessage({
-        id: messageRecord.id,
-        conversationId,
-        senderId: socket.userId,
-        body: sanitized,
-        createdAt: messageRecord.createdAt,
-      });
-    } catch (err) {
-      fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+    if (!isEncrypted) {
+      try {
+        await fastify.search.indexMessage({
+          id: messageRecord.id,
+          conversationId,
+          senderId: socket.userId,
+          body: sanitized,
+          createdAt: messageRecord.createdAt,
+        });
+      } catch (err) {
+        fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+      }
     }
 
     const recipientId = conv.memberIds.find((m) => m !== socket.userId) || null;
@@ -421,7 +487,7 @@ export async function handleMessageSend(
       conversationId,
       lastMessageId: messageRecord.id,
       lastMessageAt: messageRecord.createdAt,
-      lastMessageBody: messageRecord.body,
+      lastMessageBody: isEncrypted ? null : messageRecord.body,
       otherUserId: recipientId,
       unreadDelta: 0,
       isPending: true,
@@ -439,7 +505,7 @@ export async function handleMessageSend(
       if (r) {
         replyToPreview = {
           id: r.id,
-          body: r.body,
+          body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
           senderId: r.senderId,
           createdAt: r.createdAt.toISOString(),
           deleted: r.deleted,
@@ -451,7 +517,9 @@ export async function handleMessageSend(
       id: messageRecord.id,
       conversationId: messageRecord.conversationId,
       senderId: messageRecord.senderId,
-      body: messageRecord.body,
+      body: isEncrypted ? null : messageRecord.body,
+      encrypted: isEncrypted,
+      ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
       createdAt: messageRecord.createdAt.toISOString(),
       editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,
       deleted: messageRecord.deleted,
@@ -496,7 +564,7 @@ export async function handleMessageSend(
           if (r) {
             replyToPreview = {
               id: r.id,
-              body: r.body,
+              body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
               senderId: r.senderId,
               createdAt: r.createdAt.toISOString(),
               deleted: r.deleted,
@@ -514,7 +582,9 @@ export async function handleMessageSend(
                 id: existing.id,
                 conversationId: existing.conversationId,
                 senderId: existing.senderId,
-                body: existing.body,
+                body: existing.encrypted ? null : existing.body,
+                encrypted: Boolean(existing.encrypted),
+                ...(existing.encrypted && existing.envelope ? { envelope: existing.envelope } : {}),
                 createdAt: existing.createdAt.toISOString(),
                 editedAt: existing.editedAt ? existing.editedAt.toISOString() : null,
                 deleted: existing.deleted,
@@ -539,27 +609,29 @@ export async function handleMessageSend(
   }
 
   // Insert message into ScyllaDB
-  let mentionUserIds: string[];
-  if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
-    const parsed = await parseChannelMentions(sanitized, {
-      redis: fastify.redis,
-      coreUrl: fastify.config.CORE_URL,
-      internalToken: fastify.config.INTERNAL_TOKEN,
-      spacesUrl: fastify.config.SPACES_URL,
-      spaceId: conv.spaceId,
-      channelId: conv.channelId,
-      canMentionEveryone: ChannelChecks.mentionEveryone(channelPerms),
-      log: fastify.log,
-    });
-    mentionUserIds = parsed.userIds;
-  } else {
-    const parsed = await parseMentions(sanitized, {
-      redis: fastify.redis,
-      coreUrl: fastify.config.CORE_URL,
-      internalToken: fastify.config.INTERNAL_TOKEN,
-      log: fastify.log,
-    });
-    mentionUserIds = parsed.userIds;
+  let mentionUserIds: string[] = [];
+  if (!isEncrypted) {
+    if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
+      const parsed = await parseChannelMentions(sanitized, {
+        redis: fastify.redis,
+        coreUrl: fastify.config.CORE_URL,
+        internalToken: fastify.config.INTERNAL_TOKEN,
+        spacesUrl: fastify.config.SPACES_URL,
+        spaceId: conv.spaceId,
+        channelId: conv.channelId,
+        canMentionEveryone: ChannelChecks.mentionEveryone(channelPerms),
+        log: fastify.log,
+      });
+      mentionUserIds = parsed.userIds;
+    } else {
+      const parsed = await parseMentions(sanitized, {
+        redis: fastify.redis,
+        coreUrl: fastify.config.CORE_URL,
+        internalToken: fastify.config.INTERNAL_TOKEN,
+        log: fastify.log,
+      });
+      mentionUserIds = parsed.userIds;
+    }
   }
 
   // Respect block filters so blocked users do not receive stored mention flags
@@ -597,10 +669,26 @@ export async function handleMessageSend(
     return;
   }
 
+  if (isEncrypted && !conv.encryptionLocked) {
+    await fastify.repos.conversations.setEncryptionLocked(conversationId, true);
+    conv.encryptionLocked = true;
+    await fastify.redis
+      .publish(
+        `ws:conv:${conversationId}`,
+        JSON.stringify({
+          type: 'conversation.encryption_locked',
+          payload: { conversationId, encryption_locked: true, encryptionLocked: true },
+        })
+      )
+      .catch(() => undefined);
+  }
+
   const messageRecord = await fastify.repos.messages.insert({
     conversationId,
     senderId: socket.userId,
-    body: sanitized,
+    body: isEncrypted ? null : sanitized,
+    encrypted: isEncrypted,
+    envelope: isEncrypted ? envelope : null,
     replyToId: replyToId || null,
     forwardedFromId: forwardOf ? forwardOf.messageId : null,
     forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -643,16 +731,18 @@ export async function handleMessageSend(
 
   await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
-  try {
-    await fastify.search.indexMessage({
-      id: messageRecord.id,
-      conversationId,
-      senderId: socket.userId,
-      body: sanitized,
-      createdAt: messageRecord.createdAt,
-    });
-  } catch (err) {
-    fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+  if (!isEncrypted) {
+    try {
+      await fastify.search.indexMessage({
+        id: messageRecord.id,
+        conversationId,
+        senderId: socket.userId,
+        body: sanitized,
+        createdAt: messageRecord.createdAt,
+      });
+    } catch (err) {
+      fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+    }
   }
 
   // Update user_conversations for sender & recipients (skip DM inbox updates for space channels/threads)
@@ -662,7 +752,7 @@ export async function handleMessageSend(
       conversationId,
       lastMessageId: messageRecord.id,
       lastMessageAt: messageRecord.createdAt,
-      lastMessageBody: messageRecord.body,
+      lastMessageBody: isEncrypted ? null : messageRecord.body,
       otherUserId: conv.kind === 'direct' ? (permittedRecipients[0] || null) : null,
       unreadDelta: 0,
     });
@@ -674,7 +764,7 @@ export async function handleMessageSend(
         conversationId,
         lastMessageId: messageRecord.id,
         lastMessageAt: messageRecord.createdAt,
-        lastMessageBody: messageRecord.body,
+        lastMessageBody: isEncrypted ? null : messageRecord.body,
         otherUserId: conv.kind === 'direct' ? socket.userId : null,
         unreadDelta: 1,
       });
@@ -694,7 +784,7 @@ export async function handleMessageSend(
     if (r) {
       replyToPreview = {
         id: r.id,
-        body: r.body,
+        body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
         senderId: r.senderId,
         createdAt: r.createdAt.toISOString(),
         deleted: r.deleted,
@@ -706,7 +796,9 @@ export async function handleMessageSend(
     id: messageRecord.id,
     conversationId: messageRecord.conversationId,
     senderId: messageRecord.senderId,
-    body: messageRecord.body,
+    body: isEncrypted ? null : messageRecord.body,
+    encrypted: isEncrypted,
+    ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
     createdAt: messageRecord.createdAt.toISOString(),
     editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,
     deleted: messageRecord.deleted,

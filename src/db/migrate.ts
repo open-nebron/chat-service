@@ -38,6 +38,7 @@ export async function runMigrations(
         request_state text,
         space_id      text,
         channel_id    text,
+        encryption_locked boolean,
         PRIMARY KEY (id)
       )
     `);
@@ -64,6 +65,11 @@ export async function runMigrations(
     }
     try {
       await client.execute(`ALTER TABLE "${keyspace}".conversations ADD channel_id text`);
+    } catch {
+      // Ignore if column already exists
+    }
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".conversations ADD encryption_locked boolean`);
     } catch {
       // Ignore if column already exists
     }
@@ -118,6 +124,8 @@ export async function runMigrations(
         mentions        list<uuid>,
         pinned_at       timestamp,
         pinned_by       uuid,
+        encrypted       boolean,
+        envelope        text,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -174,6 +182,18 @@ export async function runMigrations(
       await client.execute(`ALTER TABLE "${keyspace}".messages ADD pinned_by uuid`);
     } catch {
       // Ignore
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD encrypted boolean`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD envelope text`);
+    } catch {
+      // Ignore if column already exists
     }
 
     try {

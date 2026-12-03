@@ -24,6 +24,7 @@ export interface Conversation {
   requestState?: RequestState | null;
   spaceId?: string | null;
   channelId?: string | null;
+  encryptionLocked?: boolean;
 }
 
 export interface CreateGroupParams {
@@ -64,7 +65,7 @@ export class ConversationsRepository {
     ];
 
     await this.client.execute(
-      'INSERT INTO conversations (id, kind, created_at, created_by, owner_id, member_count, member_ids, request_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO conversations (id, kind, created_at, created_by, owner_id, member_count, member_ids, request_state, encryption_locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         cassandra.types.Uuid.fromString(id),
         'direct',
@@ -74,6 +75,7 @@ export class ConversationsRepository {
         2,
         members,
         requestState,
+        false,
       ],
       { prepare: true }
     );
@@ -88,6 +90,7 @@ export class ConversationsRepository {
       memberCount: 2,
       memberIds: [userA, userB],
       requestState,
+      encryptionLocked: false,
     };
   }
 
@@ -324,17 +327,28 @@ export class ConversationsRepository {
     );
   }
 
+  async setEncryptionLocked(
+    conversationId: string,
+    locked: boolean = true
+  ): Promise<void> {
+    await this.client.execute(
+      'UPDATE conversations SET encryption_locked = ? WHERE id = ?',
+      [locked, cassandra.types.Uuid.fromString(conversationId)],
+      { prepare: true }
+    );
+  }
+
   async listPendingRequestsForRecipient(recipientId: string): Promise<Conversation[]> {
     let result: cassandra.types.ResultSet;
     try {
       result = await this.client.execute(
-        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state FROM conversations WHERE request_state = ? ALLOW FILTERING',
+        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, encryption_locked FROM conversations WHERE request_state = ? ALLOW FILTERING',
         ['pending'],
         { prepare: true }
       );
     } catch {
       result = await this.client.execute(
-        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state FROM conversations ALLOW FILTERING'
+        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, encryption_locked FROM conversations ALLOW FILTERING'
       );
     }
 
@@ -361,6 +375,7 @@ export class ConversationsRepository {
           memberCount: 2,
           memberIds,
           requestState: 'pending',
+          encryptionLocked: Boolean(row.encryption_locked),
         });
       }
     }
@@ -374,13 +389,13 @@ export class ConversationsRepository {
     let result: cassandra.types.ResultSet;
     try {
       result = await this.client.execute(
-        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state FROM conversations WHERE request_state = ? ALLOW FILTERING',
+        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, encryption_locked FROM conversations WHERE request_state = ? ALLOW FILTERING',
         ['pending'],
         { prepare: true }
       );
     } catch {
       result = await this.client.execute(
-        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state FROM conversations ALLOW FILTERING'
+        'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, encryption_locked FROM conversations ALLOW FILTERING'
       );
     }
 
@@ -411,7 +426,7 @@ export class ConversationsRepository {
 
   async getById(id: string): Promise<Conversation | null> {
     const result = await this.client.execute(
-      'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, space_id, channel_id FROM conversations WHERE id = ?',
+      'SELECT id, kind, created_at, created_by, name, owner_id, member_count, member_ids, request_state, space_id, channel_id, encryption_locked FROM conversations WHERE id = ?',
       [cassandra.types.Uuid.fromString(id)],
       { prepare: true }
     );
@@ -442,6 +457,7 @@ export class ConversationsRepository {
       requestState: (row.request_state as RequestState) ?? (row.kind === 'direct' ? 'active' : null),
       spaceId: row.space_id ?? null,
       channelId: row.channel_id ?? null,
+      encryptionLocked: Boolean(row.encryption_locked),
     };
   }
 }

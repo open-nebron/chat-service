@@ -526,7 +526,11 @@ export const threadsRoutes: FastifyPluginAsync = async (fastify) => {
               msg
                 ? {
                     id: msg.id,
-                    body: msg.deleted ? '[Message deleted]' : msg.body,
+                    body: msg.deleted
+                      ? '[Message deleted]'
+                      : msg.encrypted
+                        ? '[Encrypted message]'
+                        : (msg.body ?? ''),
                     createdAt: msg.createdAt.toISOString(),
                     deleted: msg.deleted,
                   }
@@ -641,7 +645,7 @@ export const threadsRoutes: FastifyPluginAsync = async (fastify) => {
       const serialized = serializeThread(meta, profiles, {
         starterMessage: {
           id: starterMsg.id,
-          body: starterMsg.body,
+          body: starterMsg.body ?? '',
           createdAt: starterMsg.createdAt.toISOString(),
           deleted: false,
         },

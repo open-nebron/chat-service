@@ -30,6 +30,7 @@ export interface SearchService {
     senderId: string;
     body?: string | null;
     createdAt: Date | number;
+    encrypted?: boolean;
   }): Promise<void>;
   updateMessage(id: string, body: string): Promise<void>;
   deleteMessage(id: string): Promise<void>;
@@ -76,6 +77,10 @@ export function createSearchService(options: CreateSearchServiceOptions): Search
     },
 
     async indexMessage(message): Promise<void> {
+      // Encrypted messages are excluded from Meilisearch plaintext indexing
+      if (message.encrypted || message.body == null) {
+        return;
+      }
       try {
         const createdAtNum =
           typeof message.createdAt === 'number'

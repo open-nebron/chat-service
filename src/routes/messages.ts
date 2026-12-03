@@ -41,9 +41,20 @@ const getMessagesQuerySchema = z
   })
   .strict();
 
+const messageEnvelopeSchema = z
+  .object({
+    type: z.union([z.number().int(), z.string()]),
+    ciphertext: z.string().min(1),
+    senderDeviceId: z.string().optional(),
+    iv: z.string().optional(),
+  })
+  .passthrough();
+
 const postMessageBodySchema = z
   .object({
-    body: z.string().optional().default(''),
+    body: z.string().nullable().optional().default(''),
+    encrypted: z.boolean().optional().default(false),
+    envelope: messageEnvelopeSchema.optional(),
     replyToId: z.string().optional(),
     forwardOf: z
       .object({
@@ -286,6 +297,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
           const threadSummary = threadSummaryMap.get(m.id);
           const resolvedEmojis =
+            !m.encrypted &&
+            typeof m.body === 'string' &&
             m.kind !== 'system' &&
             m.kind !== 'sticker' &&
             m.kind !== 'location_static' &&
@@ -305,7 +318,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             id: m.id,
             conversationId: m.conversationId,
             senderId: m.kind === 'system' ? null : m.senderId,
-            body: m.body,
+            body: m.encrypted ? null : m.body,
+            encrypted: Boolean(m.encrypted),
+            ...(m.encrypted && m.envelope ? { envelope: m.envelope } : {}),
             createdAt: m.createdAt.toISOString(),
             editedAt: m.editedAt ? m.editedAt.toISOString() : null,
             deleted: m.deleted,
@@ -404,8 +419,21 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
       }
 
-      const rawBody = bodyResult.data.body || '';
+      const isEncrypted = Boolean(bodyResult.data.encrypted);
+      const envelope = bodyResult.data.envelope;
+      const rawBody = typeof bodyResult.data.body === 'string' ? bodyResult.data.body : '';
       const { replyToId, forwardOf } = bodyResult.data;
+
+      if (conv.encryptionLocked && !isEncrypted) {
+        throw new ForbiddenError(
+          'encryption_required',
+          'This conversation is end-to-end encrypted. Plaintext messages are not allowed.'
+        );
+      }
+
+      if (isEncrypted && !envelope) {
+        throw new AppError('invalid_payload', 'Encrypted message must provide envelope', 400);
+      }
 
       if (replyToId) {
         if (!isValidUuid(replyToId)) {
@@ -456,21 +484,23 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         forwardSenderId = forwardOf.senderId || srcMsg.senderId;
       }
 
-      if (rawBody.includes('\u0000')) {
+      if (!isEncrypted && rawBody.includes('\u0000')) {
         throw new AppError('invalid_payload', 'Message cannot contain null bytes', 400);
       }
 
       // Strip control characters except newline and tab
-      const sanitized = rawBody
-        // eslint-disable-next-line no-control-regex
-        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-        .trim();
+      const sanitized = isEncrypted
+        ? ''
+        : rawBody
+            // eslint-disable-next-line no-control-regex
+            .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+            .trim();
 
-      if (!forwardOf && sanitized.length === 0) {
+      if (!isEncrypted && !forwardOf && sanitized.length === 0) {
         throw new AppError('empty_message', 'Message body cannot be empty', 400);
       }
 
-      if (sanitized.length > 4000) {
+      if (!isEncrypted && sanitized.length > 4000) {
         throw new AppError('message_too_long', 'Message cannot exceed 4000 characters', 400);
       }
 
@@ -481,10 +511,28 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       if (conv.requestState === 'pending') {
+        if (isEncrypted && !conv.encryptionLocked) {
+          await fastify.repos.conversations.setEncryptionLocked(id, true);
+          conv.encryptionLocked = true;
+          try {
+            await fastify.redis.publish(
+              `ws:conv:${id}`,
+              JSON.stringify({
+                type: 'conversation.encryption_locked',
+                payload: { conversationId: id, encryption_locked: true, encryptionLocked: true },
+              })
+            );
+          } catch {
+            // Non-fatal
+          }
+        }
+
         const message = await fastify.repos.messages.insert({
           conversationId: id,
           senderId: currentUserId,
-          body: sanitized,
+          body: isEncrypted ? null : sanitized,
+          encrypted: isEncrypted,
+          envelope: isEncrypted ? envelope : null,
           replyToId: replyToId || null,
           forwardedFromId: forwardOf ? forwardOf.messageId : null,
           forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -493,16 +541,18 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
         await recordMessageLiveStats(fastify.redis, id, message.id);
 
-        try {
-          await fastify.search.indexMessage({
-            id: message.id,
-            conversationId: id,
-            senderId: currentUserId,
-            body: sanitized,
-            createdAt: message.createdAt,
-          });
-        } catch (err) {
-          request.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+        if (!isEncrypted) {
+          try {
+            await fastify.search.indexMessage({
+              id: message.id,
+              conversationId: id,
+              senderId: currentUserId,
+              body: sanitized,
+              createdAt: message.createdAt,
+            });
+          } catch (err) {
+            request.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+          }
         }
 
         const recipientId =
@@ -514,7 +564,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           conversationId: id,
           lastMessageId: message.id,
           lastMessageAt: message.createdAt,
-          lastMessageBody: message.body,
+          lastMessageBody: isEncrypted ? null : message.body,
           otherUserId: recipientId,
           unreadDelta: 0,
           isPending: true,
@@ -531,7 +581,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           if (r) {
             replyToPreview = {
               id: r.id,
-              body: r.body,
+              body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
               senderId: r.senderId,
               createdAt: r.createdAt.toISOString(),
               deleted: r.deleted,
@@ -543,7 +593,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           id: message.id,
           conversationId: message.conversationId,
           senderId: message.senderId,
-          body: message.body,
+          body: isEncrypted ? null : message.body,
+          encrypted: isEncrypted,
+          ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
           createdAt: message.createdAt.toISOString(),
           editedAt: message.editedAt ? message.editedAt.toISOString() : null,
           deleted: message.deleted,
@@ -607,27 +659,29 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
-      let mentionUserIds: string[];
-      if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
-        const parsed = await parseChannelMentions(sanitized, {
-          redis: fastify.redis,
-          coreUrl: fastify.config.CORE_URL,
-          internalToken: fastify.config.INTERNAL_TOKEN,
-          spacesUrl: fastify.config.SPACES_URL,
-          spaceId: conv.spaceId,
-          channelId: conv.channelId,
-          canMentionEveryone: ChannelChecks.mentionEveryone(channelPerms),
-          log: request.log,
-        });
-        mentionUserIds = parsed.userIds;
-      } else {
-        const parsed = await parseMentions(sanitized, {
-          redis: fastify.redis,
-          coreUrl: fastify.config.CORE_URL,
-          internalToken: fastify.config.INTERNAL_TOKEN,
-          log: request.log,
-        });
-        mentionUserIds = parsed.userIds;
+      let mentionUserIds: string[] = [];
+      if (!isEncrypted) {
+        if (isSpaceConversationKind(conv.kind) && conv.spaceId && conv.channelId) {
+          const parsed = await parseChannelMentions(sanitized, {
+            redis: fastify.redis,
+            coreUrl: fastify.config.CORE_URL,
+            internalToken: fastify.config.INTERNAL_TOKEN,
+            spacesUrl: fastify.config.SPACES_URL,
+            spaceId: conv.spaceId,
+            channelId: conv.channelId,
+            canMentionEveryone: ChannelChecks.mentionEveryone(channelPerms),
+            log: request.log,
+          });
+          mentionUserIds = parsed.userIds;
+        } else {
+          const parsed = await parseMentions(sanitized, {
+            redis: fastify.redis,
+            coreUrl: fastify.config.CORE_URL,
+            internalToken: fastify.config.INTERNAL_TOKEN,
+            log: request.log,
+          });
+          mentionUserIds = parsed.userIds;
+        }
       }
 
       if (isSpaceConversationKind(conv.kind) && mentionUserIds.length > 0 && fastify.config?.INTERNAL_TOKEN) {
@@ -653,10 +707,28 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new SlowModeError(slowModeCheck.retryAfterSeconds);
       }
 
+      if (isEncrypted && !conv.encryptionLocked) {
+        await fastify.repos.conversations.setEncryptionLocked(id, true);
+        conv.encryptionLocked = true;
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${id}`,
+            JSON.stringify({
+              type: 'conversation.encryption_locked',
+              payload: { conversationId: id, encryption_locked: true, encryptionLocked: true },
+            })
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+
       const message = await fastify.repos.messages.insert({
         conversationId: id,
         senderId: currentUserId,
-        body: sanitized,
+        body: isEncrypted ? null : sanitized,
+        encrypted: isEncrypted,
+        envelope: isEncrypted ? envelope : null,
         replyToId: replyToId || null,
         forwardedFromId: forwardOf ? forwardOf.messageId : null,
         forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -699,16 +771,18 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       await recordMessageLiveStats(fastify.redis, id, message.id);
 
-      try {
-        await fastify.search.indexMessage({
-          id: message.id,
-          conversationId: id,
-          senderId: currentUserId,
-          body: sanitized,
-          createdAt: message.createdAt,
-        });
-      } catch (err) {
-        request.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+      if (!isEncrypted) {
+        try {
+          await fastify.search.indexMessage({
+            id: message.id,
+            conversationId: id,
+            senderId: currentUserId,
+            body: sanitized,
+            createdAt: message.createdAt,
+          });
+        } catch (err) {
+          request.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+        }
       }
 
       // Update user_conversations for sender & recipients (skip DM inbox updates for space channels/threads)
@@ -718,7 +792,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           conversationId: id,
           lastMessageId: message.id,
           lastMessageAt: message.createdAt,
-          lastMessageBody: message.body,
+          lastMessageBody: isEncrypted ? null : message.body,
           otherUserId: conv.kind === 'direct' ? (permittedRecipients[0] || null) : null,
           unreadDelta: 0,
         });
@@ -730,7 +804,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             conversationId: id,
             lastMessageId: message.id,
             lastMessageAt: message.createdAt,
-            lastMessageBody: message.body,
+            lastMessageBody: isEncrypted ? null : message.body,
             otherUserId: conv.kind === 'direct' ? currentUserId : null,
             unreadDelta: 1,
           });
@@ -745,7 +819,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         if (r) {
           replyToPreview = {
             id: r.id,
-            body: r.body,
+            body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
             senderId: r.senderId,
             createdAt: r.createdAt.toISOString(),
             deleted: r.deleted,
@@ -754,7 +828,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       let postResolvedEmojis: Array<{ token: string; name: string; imageUrl: string }> = [];
-      if (isSpaceConversationKind(conv.kind) && conv.spaceId) {
+      if (!isEncrypted && typeof message.body === 'string' && isSpaceConversationKind(conv.kind) && conv.spaceId) {
         const emojiMap = await fetchSpaceEmojisMap(
           fastify.redis,
           fastify.config.SPACES_URL,
@@ -768,7 +842,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         id: message.id,
         conversationId: message.conversationId,
         senderId: message.senderId,
-        body: message.body,
+        body: isEncrypted ? null : message.body,
+        encrypted: isEncrypted,
+        ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
         createdAt: message.createdAt.toISOString(),
         editedAt: message.editedAt ? message.editedAt.toISOString() : null,
         deleted: message.deleted,
@@ -1058,7 +1134,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         if (r) {
           replyToPreview = {
             id: r.id,
-            body: r.body,
+            body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
             senderId: r.senderId,
             createdAt: r.createdAt.toISOString(),
             deleted: r.deleted,
@@ -1513,7 +1589,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         if (r) {
           replyToPreview = {
             id: r.id,
-            body: r.body,
+            body: r.encrypted ? '[Encrypted message]' : (r.body ?? ''),
             senderId: r.senderId,
             createdAt: r.createdAt.toISOString(),
             deleted: r.deleted,
@@ -1525,7 +1601,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         id: m.id,
         conversationId: m.conversationId,
         senderId: m.kind === 'system' ? null : m.senderId,
-        body: m.body,
+        body: m.encrypted ? null : m.body,
+        encrypted: Boolean(m.encrypted),
+        ...(m.encrypted && m.envelope ? { envelope: m.envelope } : {}),
         createdAt: m.createdAt.toISOString(),
         editedAt: m.editedAt ? m.editedAt.toISOString() : null,
         deleted: m.deleted,
@@ -2628,7 +2706,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         items.push({
           conversationId: row.conversationId,
           messageId: row.messageId,
-          body: msg.body,
+          body: msg.encrypted ? '[Encrypted message]' : (msg.body ?? ''),
           senderId: msg.senderId,
           sender,
           conversationPreview,

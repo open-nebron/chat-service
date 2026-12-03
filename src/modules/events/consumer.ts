@@ -611,7 +611,7 @@ export class RedisStreamEventConsumer {
 
             if (convId && msgId && this.repos) {
               const existingMsg = await this.repos.messages.getById(convId, msgId);
-              if (existingMsg && existingMsg.kind === 'call_invite') {
+              if (existingMsg && existingMsg.kind === 'call_invite' && existingMsg.body) {
                 let parsedBody: Record<string, unknown> = {};
                 try {
                   parsedBody = JSON.parse(existingMsg.body);

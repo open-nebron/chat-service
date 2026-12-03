@@ -123,6 +123,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
               peerUserId,
               request_state: 'rejected',
               requestState: 'rejected',
+              encryption_locked: Boolean(existingConv.encryptionLocked),
+              encryptionLocked: Boolean(existingConv.encryptionLocked),
             },
           });
         }
@@ -135,6 +137,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             peerUserId,
             request_state: existingConv.requestState || 'active',
             requestState: existingConv.requestState || 'active',
+            encryption_locked: Boolean(existingConv.encryptionLocked),
+            encryptionLocked: Boolean(existingConv.encryptionLocked),
           },
         });
       }
@@ -245,6 +249,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             peerUserId,
             request_state: 'pending',
             requestState: 'pending',
+            encryption_locked: Boolean(conv.encryptionLocked),
+            encryptionLocked: Boolean(conv.encryptionLocked),
           },
         });
       }
@@ -260,6 +266,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             peerUserId,
             request_state: 'rejected',
             requestState: 'rejected',
+            encryption_locked: Boolean(conv.encryptionLocked),
+            encryptionLocked: Boolean(conv.encryptionLocked),
           },
         });
       }
@@ -314,6 +322,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           peerUserId,
           request_state: 'active',
           requestState: 'active',
+          encryption_locked: Boolean(conv.encryptionLocked),
+          encryptionLocked: Boolean(conv.encryptionLocked),
         },
       });
     }
@@ -949,6 +959,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           body: string;
           senderId: string;
           createdAt: string;
+          encrypted?: boolean;
+          envelope?: unknown;
         } | null = null;
 
         if (uc.lastMessageId) {
@@ -959,9 +971,14 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           if (msg) {
             lastMessage = {
               id: msg.id,
-              body: msg.deleted ? 'Message deleted' : msg.body,
+              body: msg.deleted
+                ? 'Message deleted'
+                : msg.encrypted
+                  ? '[Encrypted message]'
+                  : (msg.body ?? ''),
               senderId: msg.senderId,
               createdAt: msg.createdAt.toISOString(),
+              ...(msg.encrypted ? { encrypted: true, envelope: msg.envelope ?? null } : {}),
             };
           }
         }
@@ -976,6 +993,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             lastMessage,
             unreadCount: uc.unreadCount,
             lastMessageAt: uc.lastMessageAt ? uc.lastMessageAt.toISOString() : null,
+            encryption_locked: Boolean(conv.encryptionLocked),
+            encryptionLocked: Boolean(conv.encryptionLocked),
           });
         } else {
           // Direct conversation
@@ -989,6 +1008,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             request_state: conv.requestState || 'active',
             requestState: conv.requestState || 'active',
             isPending: Boolean(uc.isPending),
+            encryption_locked: Boolean(conv.encryptionLocked),
+            encryptionLocked: Boolean(conv.encryptionLocked),
           });
         }
       }
@@ -1020,6 +1041,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           body: string;
           senderId: string;
           createdAt: string;
+          encrypted?: boolean;
+          envelope?: unknown;
         } | null = null;
 
         const msgs = await fastify.repos.messages.listBefore(conv.id, undefined, 1);
@@ -1027,9 +1050,14 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           const msg = msgs[0];
           lastMessage = {
             id: msg.id,
-            body: msg.deleted ? 'Message deleted' : msg.body,
+            body: msg.deleted
+              ? 'Message deleted'
+              : msg.encrypted
+                ? '[Encrypted message]'
+                : (msg.body ?? ''),
             senderId: msg.senderId,
             createdAt: msg.createdAt.toISOString(),
+            ...(msg.encrypted ? { encrypted: true, envelope: msg.envelope ?? null } : {}),
           };
         }
 
@@ -1047,6 +1075,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           request_state: 'pending',
           requestState: 'pending',
           isPending: true,
+          encryption_locked: Boolean(conv.encryptionLocked),
+          encryptionLocked: Boolean(conv.encryptionLocked),
         });
       }
 
@@ -1664,6 +1694,67 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       return reply.status(200).send({ data: updatedConv });
+    }
+  );
+
+  // POST /conversations/:id/encryption — enable irreversible E2E encryption lock on a direct conversation
+  fastify.post(
+    '/conversations/:id/encryption',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      if (!isValidUuid(id)) {
+        throw new AppError('invalid_uuid', 'Invalid conversation id', 400);
+      }
+
+      const conv = await fastify.repos.conversations.getById(id);
+      if (!conv) {
+        throw new NotFoundError('conversation_not_found', 'Conversation not found');
+      }
+
+      const currentUserId = request.user!.userId;
+      if (!conv.memberIds.includes(currentUserId)) {
+        throw new ForbiddenError('not_a_member', 'User is not a member of this conversation');
+      }
+
+      if (!conv.encryptionLocked) {
+        await fastify.repos.conversations.setEncryptionLocked(id, true);
+        try {
+          await fastify.redis.publish(
+            `ws:conv:${id}`,
+            JSON.stringify({
+              type: 'conversation.encryption_locked',
+              payload: {
+                conversationId: id,
+                encryption_locked: true,
+                encryptionLocked: true,
+                lockedBy: currentUserId,
+              },
+            })
+          );
+        } catch (err: unknown) {
+          request.log.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            'Failed publishing conversation.encryption_locked'
+          );
+        }
+      }
+
+      return reply.status(200).send({
+        data: {
+          id,
+          encryption_locked: true,
+          encryptionLocked: true,
+        },
+      });
     }
   );
 
