@@ -5,6 +5,7 @@ import { parseEvent } from '@nebron/contracts';
 import type { SubscriptionManager } from '../../ws/subscriptions.js';
 import type { Repositories } from '../../plugins/repos.js';
 import { invalidateSpacePermissionCache } from '../../lib/space-permissions.js';
+import { invalidateUserKeyStatusCache } from '../../lib/key-status.js';
 
 export interface RedisStreamConsumerOptions {
   redisUrl: string;
@@ -223,6 +224,9 @@ export class RedisStreamEventConsumer {
         const wsType =
           fields.type === 'keys.device_added' ? 'device_added' : 'device_removed';
         const p = (payloadObj || {}) as { userId?: string; deviceId?: string };
+        if (p.userId) {
+          await invalidateUserKeyStatusCache(this.redis ?? undefined, p.userId);
+        }
         if (p.userId && p.deviceId && this.repos) {
           const userConvs = await this.repos.userConversations
             .listForUser(p.userId, 200)

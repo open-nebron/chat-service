@@ -127,6 +127,8 @@ export async function runMigrations(
         encrypted       boolean,
         envelope        text,
         envelopes       text,
+        encryption_status text,
+        recipient_encryption text,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -201,6 +203,36 @@ export async function runMigrations(
       await client.execute(`ALTER TABLE "${keyspace}".messages ADD envelopes text`);
     } catch {
       // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD encryption_status text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD recipient_encryption text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      const msgRows = await client.execute(
+        `SELECT conversation_id, message_id, encrypted, encryption_status FROM "${keyspace}".messages`
+      );
+      for (const row of msgRows.rows) {
+        if (!row.encryption_status) {
+          const nextStatus = row.encrypted ? 'encrypted' : 'plaintext';
+          await client.execute(
+            `UPDATE "${keyspace}".messages SET encryption_status = ? WHERE conversation_id = ? AND message_id = ?`,
+            [nextStatus, row.conversation_id, row.message_id],
+            { prepare: true }
+          );
+        }
+      }
+    } catch {
+      // Ignore backfill failure on restricted environments
     }
 
     try {

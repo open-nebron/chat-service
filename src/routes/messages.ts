@@ -27,6 +27,7 @@ import {
   hydrateReactionSummaries,
   STICKER_REACTION_PREFIX,
 } from '../lib/stickers.js';
+import { evaluateDefaultOnE2E } from '../lib/e2e-enforcement.js';
 
 const getMessagesParamsSchema = z
   .object({
@@ -65,6 +66,16 @@ const postMessageBodySchema = z
     group_encrypted: z.boolean().optional().default(false),
     envelope: messageEnvelopeSchema.optional(),
     envelopes: z.array(multiDeviceEnvelopeItemSchema).min(1).max(64).optional(),
+    recipientEncryption: z
+      .array(
+        z.object({
+          userId: z.string().min(1),
+          encrypted: z.boolean(),
+        })
+      )
+      .max(200)
+      .optional(),
+    encryptionFallback: z.enum(['encrypt_error']).optional(),
     replyToId: z.string().optional(),
     forwardOf: z
       .object({
@@ -324,12 +335,18 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
                 fastify.config.INTERNAL_TOKEN
               )
             : rawReactions;
+          const msgEncStatus =
+            m.encryptionStatus ?? (m.encrypted ? 'encrypted' : 'plaintext');
           return {
             id: m.id,
             conversationId: m.conversationId,
             senderId: m.kind === 'system' ? null : m.senderId,
-            body: m.encrypted ? null : m.body,
+            body: msgEncStatus === 'encrypted' ? null : m.body,
             encrypted: Boolean(m.encrypted),
+            encryptionStatus: msgEncStatus,
+            ...(m.recipientEncryption?.length
+              ? { recipientEncryption: m.recipientEncryption }
+              : {}),
             ...(m.encrypted && m.envelope ? { envelope: m.envelope } : {}),
             ...(m.encrypted && m.envelopes?.length ? { envelopes: m.envelopes } : {}),
             createdAt: m.createdAt.toISOString(),
@@ -435,14 +452,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       const envelope = bodyResult.data.envelope;
       const envelopes = bodyResult.data.envelopes;
       const rawBody = typeof bodyResult.data.body === 'string' ? bodyResult.data.body : '';
-      const { replyToId, forwardOf } = bodyResult.data;
-
-      if (conv.encryptionLocked && !isEncrypted) {
-        throw new ForbiddenError(
-          'encryption_required',
-          'This conversation is end-to-end encrypted. Plaintext messages are not allowed.'
-        );
-      }
+      const { replyToId, forwardOf, recipientEncryption, encryptionFallback } = bodyResult.data;
 
       if (isEncrypted && !envelope && (!envelopes || envelopes.length === 0)) {
         throw new AppError('invalid_payload', 'Encrypted message must provide envelope or envelopes', 400);
@@ -497,25 +507,39 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         forwardSenderId = forwardOf.senderId || srcMsg.senderId;
       }
 
-      if (!isEncrypted && rawBody.includes('\u0000')) {
+      if ((!isEncrypted || rawBody.length > 0) && rawBody.includes('\u0000')) {
         throw new AppError('invalid_payload', 'Message cannot contain null bytes', 400);
       }
 
       // Strip control characters except newline and tab
-      const sanitized = isEncrypted
-        ? ''
-        : rawBody
-            // eslint-disable-next-line no-control-regex
-            .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-            .trim();
+      const sanitized = rawBody
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .trim();
 
       if (!isEncrypted && !forwardOf && sanitized.length === 0) {
         throw new AppError('empty_message', 'Message body cannot be empty', 400);
       }
 
-      if (!isEncrypted && sanitized.length > 4000) {
+      if ((!isEncrypted || sanitized.length > 0) && sanitized.length > 4000) {
         throw new AppError('message_too_long', 'Message cannot exceed 4000 characters', 400);
       }
+
+      const e2eDecision = await evaluateDefaultOnE2E({
+        conv,
+        senderId: currentUserId,
+        isEncrypted,
+        sanitizedBody: sanitized,
+        envelope: envelope ?? null,
+        envelopes: envelopes ?? null,
+        recipientEncryption: recipientEncryption ?? null,
+        encryptionFallback: encryptionFallback ?? null,
+        redis: fastify.redis,
+        coreUrl: fastify.config?.CORE_URL,
+        spacesUrl: fastify.config?.SPACES_URL,
+        internalToken: fastify.config?.INTERNAL_TOKEN,
+        logger: request.log,
+      });
 
       // Check request_state
       if (conv.requestState === 'rejected') {
@@ -540,13 +564,16 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           }
         }
 
+        const storedPlainBody = e2eDecision.storePlaintextBody ? sanitized : null;
         const message = await fastify.repos.messages.insert({
           conversationId: id,
           senderId: currentUserId,
-          body: isEncrypted ? null : sanitized,
-          encrypted: isEncrypted,
-          envelope: isEncrypted ? (envelope ?? envelopes?.[0]?.envelope ?? null) : null,
-          envelopes: isEncrypted ? (envelopes ?? null) : null,
+          body: storedPlainBody,
+          encrypted: e2eDecision.storeEncrypted,
+          encryptionStatus: e2eDecision.encryptionStatus,
+          recipientEncryption: e2eDecision.recipientEncryption,
+          envelope: e2eDecision.storeEncrypted ? (envelope ?? envelopes?.[0]?.envelope ?? null) : null,
+          envelopes: e2eDecision.storeEncrypted ? (envelopes ?? null) : null,
           replyToId: replyToId || null,
           forwardedFromId: forwardOf ? forwardOf.messageId : null,
           forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -555,7 +582,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
         await recordMessageLiveStats(fastify.redis, id, message.id);
 
-        if (!isEncrypted) {
+        if (e2eDecision.encryptionStatus === 'plaintext') {
           try {
             await fastify.search.indexMessage({
               id: message.id,
@@ -578,7 +605,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           conversationId: id,
           lastMessageId: message.id,
           lastMessageAt: message.createdAt,
-          lastMessageBody: isEncrypted ? null : message.body,
+          lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : message.body,
           otherUserId: recipientId,
           unreadDelta: 0,
           isPending: true,
@@ -607,10 +634,14 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           id: message.id,
           conversationId: message.conversationId,
           senderId: message.senderId,
-          body: isEncrypted ? null : message.body,
-          encrypted: isEncrypted,
-          ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
-          ...(isEncrypted && message.envelopes?.length ? { envelopes: message.envelopes } : {}),
+          body: e2eDecision.encryptionStatus === 'encrypted' ? null : message.body,
+          encrypted: e2eDecision.storeEncrypted,
+          encryptionStatus: e2eDecision.encryptionStatus,
+          ...(message.recipientEncryption?.length
+            ? { recipientEncryption: message.recipientEncryption }
+            : {}),
+          ...(e2eDecision.storeEncrypted && message.envelope ? { envelope: message.envelope } : {}),
+          ...(e2eDecision.storeEncrypted && message.envelopes?.length ? { envelopes: message.envelopes } : {}),
           createdAt: message.createdAt.toISOString(),
           editedAt: message.editedAt ? message.editedAt.toISOString() : null,
           deleted: message.deleted,
@@ -738,13 +769,16 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
+      const storedPlainBody = e2eDecision.storePlaintextBody ? sanitized : null;
       const message = await fastify.repos.messages.insert({
         conversationId: id,
         senderId: currentUserId,
-        body: isEncrypted ? null : sanitized,
-        encrypted: isEncrypted,
-        envelope: isEncrypted ? (envelope ?? envelopes?.[0]?.envelope ?? null) : null,
-        envelopes: isEncrypted ? (envelopes ?? null) : null,
+        body: storedPlainBody,
+        encrypted: e2eDecision.storeEncrypted,
+        encryptionStatus: e2eDecision.encryptionStatus,
+        recipientEncryption: e2eDecision.recipientEncryption,
+        envelope: e2eDecision.storeEncrypted ? (envelope ?? envelopes?.[0]?.envelope ?? null) : null,
+        envelopes: e2eDecision.storeEncrypted ? (envelopes ?? null) : null,
         replyToId: replyToId || null,
         forwardedFromId: forwardOf ? forwardOf.messageId : null,
         forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -787,7 +821,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       await recordMessageLiveStats(fastify.redis, id, message.id);
 
-      if (!isEncrypted) {
+      if (e2eDecision.encryptionStatus === 'plaintext') {
         try {
           await fastify.search.indexMessage({
             id: message.id,
@@ -808,7 +842,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           conversationId: id,
           lastMessageId: message.id,
           lastMessageAt: message.createdAt,
-          lastMessageBody: isEncrypted ? null : message.body,
+          lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : message.body,
           otherUserId: conv.kind === 'direct' ? (permittedRecipients[0] || null) : null,
           unreadDelta: 0,
         });
@@ -820,7 +854,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             conversationId: id,
             lastMessageId: message.id,
             lastMessageAt: message.createdAt,
-            lastMessageBody: isEncrypted ? null : message.body,
+            lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : message.body,
             otherUserId: conv.kind === 'direct' ? currentUserId : null,
             unreadDelta: 1,
           });
@@ -858,11 +892,15 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         id: message.id,
         conversationId: message.conversationId,
         senderId: message.senderId,
-        body: isEncrypted ? null : message.body,
-        encrypted: isEncrypted,
+        body: e2eDecision.encryptionStatus === 'encrypted' ? null : message.body,
+        encrypted: e2eDecision.storeEncrypted,
+        encryptionStatus: e2eDecision.encryptionStatus,
+        ...(message.recipientEncryption?.length
+          ? { recipientEncryption: message.recipientEncryption }
+          : {}),
         ...(isGroupEncrypted ? { group_encrypted: true } : {}),
-        ...(isEncrypted && message.envelope ? { envelope: message.envelope } : {}),
-        ...(isEncrypted && message.envelopes?.length ? { envelopes: message.envelopes } : {}),
+        ...(e2eDecision.storeEncrypted && message.envelope ? { envelope: message.envelope } : {}),
+        ...(e2eDecision.storeEncrypted && message.envelopes?.length ? { envelopes: message.envelopes } : {}),
         createdAt: message.createdAt.toISOString(),
         editedAt: message.editedAt ? message.editedAt.toISOString() : null,
         deleted: message.deleted,

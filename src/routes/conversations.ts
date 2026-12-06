@@ -11,6 +11,7 @@ import {
   isSpaceConversationKind,
 } from '../lib/space-permissions.js';
 import { capture } from '../lib/analytics.js';
+import { fetchRecipientsKeyStatus } from '../lib/key-status.js';
 
 function sanitizeGroupName(name: unknown): string {
   if (typeof name !== 'string') {
@@ -134,6 +135,17 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           });
         }
 
+        const keyStatusMap = await fetchRecipientsKeyStatus(
+          fastify.redis,
+          fastify.config.CORE_URL,
+          fastify.config.INTERNAL_TOKEN,
+          [peerUserId],
+          request.log
+        );
+        const existingDerivedLocked = Boolean(
+          existingConv.encryptionLocked || keyStatusMap.get(peerUserId)
+        );
+
         return reply.status(200).send({
           data: {
             id: existingConv.id,
@@ -142,8 +154,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             peerUserId,
             request_state: existingConv.requestState || 'active',
             requestState: existingConv.requestState || 'active',
-            encryption_locked: Boolean(existingConv.encryptionLocked),
-            encryptionLocked: Boolean(existingConv.encryptionLocked),
+            encryption_locked: existingDerivedLocked,
+            encryptionLocked: existingDerivedLocked,
           },
         });
       }
@@ -215,6 +227,15 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         requestState
       );
 
+      const keyStatusMap = await fetchRecipientsKeyStatus(
+        fastify.redis,
+        fastify.config.CORE_URL,
+        fastify.config.INTERNAL_TOKEN,
+        [peerUserId],
+        request.log
+      );
+      const derivedLocked = Boolean(conv.encryptionLocked || keyStatusMap.get(peerUserId));
+
       if (requestState === 'pending') {
         // Create conversation so sender sees it with Pending badge
         // Do NOT add user_conversations row for recipient
@@ -254,8 +275,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             peerUserId,
             request_state: 'pending',
             requestState: 'pending',
-            encryption_locked: Boolean(conv.encryptionLocked),
-            encryptionLocked: Boolean(conv.encryptionLocked),
+            encryption_locked: derivedLocked,
+            encryptionLocked: derivedLocked,
           },
         });
       }
@@ -271,8 +292,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             peerUserId,
             request_state: 'rejected',
             requestState: 'rejected',
-            encryption_locked: Boolean(conv.encryptionLocked),
-            encryptionLocked: Boolean(conv.encryptionLocked),
+            encryption_locked: derivedLocked,
+            encryptionLocked: derivedLocked,
           },
         });
       }
@@ -327,8 +348,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           peerUserId,
           request_state: 'active',
           requestState: 'active',
-          encryption_locked: Boolean(conv.encryptionLocked),
-          encryptionLocked: Boolean(conv.encryptionLocked),
+          encryption_locked: derivedLocked,
+          encryptionLocked: derivedLocked,
         },
       });
     }
@@ -978,11 +999,30 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         beforeDate
       );
 
+      const convs = await Promise.all(
+        userConvs.map((uc) => fastify.repos.conversations.getById(uc.conversationId))
+      );
+      const allPeerIds = new Set<string>();
+      for (const c of convs) {
+        if (!c) continue;
+        for (const m of c.memberIds) {
+          if (m && m !== currentUserId) allPeerIds.add(m);
+        }
+      }
+      const keyStatusMap = await fetchRecipientsKeyStatus(
+        fastify.redis,
+        fastify.config.CORE_URL,
+        fastify.config.INTERNAL_TOKEN,
+        Array.from(allPeerIds),
+        request.log
+      );
+
       const items: Record<string, unknown>[] = [];
 
-      for (const uc of userConvs) {
-        const conv = await fastify.repos.conversations.getById(uc.conversationId);
-        if (!conv) continue;
+      for (let i = 0; i < userConvs.length; i++) {
+        const uc = userConvs[i];
+        const conv = convs[i];
+        if (!uc || !conv) continue;
 
         if (kind !== 'all' && conv.kind !== kind) {
           continue;
@@ -1027,6 +1067,11 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
           }
         }
 
+        const recipientPeers = conv.memberIds.filter((m) => m && m !== currentUserId);
+        const derivedLocked = Boolean(
+          conv.encryptionLocked || recipientPeers.some((uid) => keyStatusMap.get(uid) === true)
+        );
+
         if (conv.kind === 'group') {
           items.push({
             id: uc.conversationId,
@@ -1037,8 +1082,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             lastMessage,
             unreadCount: uc.unreadCount,
             lastMessageAt: uc.lastMessageAt ? uc.lastMessageAt.toISOString() : null,
-            encryption_locked: Boolean(conv.encryptionLocked),
-            encryptionLocked: Boolean(conv.encryptionLocked),
+            encryption_locked: derivedLocked,
+            encryptionLocked: derivedLocked,
           });
         } else {
           // Direct conversation
@@ -1052,8 +1097,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
             request_state: conv.requestState || 'active',
             requestState: conv.requestState || 'active',
             isPending: Boolean(uc.isPending),
-            encryption_locked: Boolean(conv.encryptionLocked),
-            encryptionLocked: Boolean(conv.encryptionLocked),
+            encryption_locked: derivedLocked,
+            encryptionLocked: derivedLocked,
           });
         }
       }

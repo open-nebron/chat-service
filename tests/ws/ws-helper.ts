@@ -108,14 +108,38 @@ export function waitForClose(
 export interface MockCoreServer {
   url: string;
   setRelationship(targetUserId: string, state: { blocked: boolean }): void;
+  setKeyStatus(userId: string, hasKeys: boolean): void;
   close(): Promise<void>;
 }
 
 export function startMockCoreServer(port = 0): Promise<MockCoreServer> {
   const relationships = new Map<string, { blocked: boolean }>();
+  const keyStatus = new Map<string, boolean>();
 
   const server = http.createServer((req, res) => {
     const parsedUrl = new URL(req.url || '', 'http://127.0.0.1');
+    if (parsedUrl.pathname === '/internal/keys/status' && req.method === 'POST') {
+      let rawBody = '';
+      req.on('data', (chunk) => {
+        rawBody += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const body = rawBody ? (JSON.parse(rawBody) as { userIds?: string[] }) : {};
+          const userIds = Array.isArray(body.userIds) ? body.userIds : [];
+          const status: Record<string, boolean> = {};
+          for (const id of userIds) {
+            status[id] = Boolean(keyStatus.get(id));
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status }));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'invalid_payload' } }));
+        }
+      });
+      return;
+    }
     if (parsedUrl.pathname === '/relationships/check') {
       const userIds = (parsedUrl.searchParams.get('userIds') || '').split(',').filter(Boolean);
       const data: Record<string, any> = {};
@@ -145,6 +169,9 @@ export function startMockCoreServer(port = 0): Promise<MockCoreServer> {
         url: `http://127.0.0.1:${actualPort}`,
         setRelationship(targetUserId: string, state: { blocked: boolean }) {
           relationships.set(targetUserId, state);
+        },
+        setKeyStatus(userId: string, hasKeys: boolean) {
+          keyStatus.set(userId, hasKeys);
         },
         close: () => new Promise<void>((r) => server.close(() => r())),
       });

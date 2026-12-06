@@ -13,6 +13,8 @@ import { capture } from '../../lib/analytics.js';
 import { recordMessageLiveStats } from '../../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../../lib/mention-parser.js';
 import { emitMentionEvents } from '../../lib/mention-events.js';
+import { evaluateDefaultOnE2E, type EvaluatedE2EResult } from '../../lib/e2e-enforcement.js';
+import { ForbiddenError } from '../../lib/errors.js';
 
 export interface MessageSendIn {
   type: 'message.send';
@@ -37,6 +39,11 @@ export interface MessageSendIn {
         iv?: string;
       };
     }>;
+    recipientEncryption?: Array<{
+      userId: string;
+      encrypted: boolean;
+    }>;
+    encryptionFallback?: 'encrypt_error';
     clientId?: string;
     replyToId?: string;
     forwardOf?: {
@@ -76,8 +83,19 @@ export async function handleMessageSend(
     return;
   }
 
-  const { conversationId, body, encrypted, group_encrypted, envelope, envelopes, clientId, replyToId, forwardOf } =
-    message.payload || {};
+  const {
+    conversationId,
+    body,
+    encrypted,
+    group_encrypted,
+    envelope,
+    envelopes,
+    recipientEncryption,
+    encryptionFallback,
+    clientId,
+    replyToId,
+    forwardOf,
+  } = message.payload || {};
   const isGroupEncrypted = Boolean(group_encrypted);
   const isEncrypted = Boolean(encrypted || isGroupEncrypted);
 
@@ -274,20 +292,6 @@ export async function handleMessageSend(
     forwardSenderId = forwardOf.senderId || srcMsg.senderId;
   }
 
-  if (conv.encryptionLocked && !isEncrypted) {
-    socket.send(
-      JSON.stringify({
-        type: 'error',
-        payload: {
-          code: 'encryption_required',
-          message: 'This conversation is end-to-end encrypted. Plaintext messages are not allowed.',
-        },
-        ...(ackId !== undefined ? { ackId } : {}),
-      })
-    );
-    return;
-  }
-
   const hasSingleEnvelope =
     Boolean(
       envelope &&
@@ -324,7 +328,7 @@ export async function handleMessageSend(
   }
 
   const rawBody = typeof body === 'string' ? body : '';
-  if (!isEncrypted && rawBody.includes('\u0000')) {
+  if ((!isEncrypted || rawBody.length > 0) && rawBody.includes('\u0000')) {
     socket.send(
       JSON.stringify({
         type: 'error',
@@ -336,12 +340,10 @@ export async function handleMessageSend(
   }
 
   // Strip control characters except newline and tab
-  const sanitized = isEncrypted
-    ? ''
-    : rawBody
-        // eslint-disable-next-line no-control-regex
-        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-        .trim();
+  const sanitized = rawBody
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim();
 
   if (!isEncrypted && !forwardOf && sanitized.length === 0) {
     socket.send(
@@ -354,11 +356,44 @@ export async function handleMessageSend(
     return;
   }
 
-  if (!isEncrypted && sanitized.length > 4000) {
+  if ((!isEncrypted || sanitized.length > 0) && sanitized.length > 4000) {
     socket.send(
       JSON.stringify({
         type: 'error',
         payload: { code: 'message_too_long', message: 'Message cannot exceed 4000 characters' },
+        ...(ackId !== undefined ? { ackId } : {}),
+      })
+    );
+    return;
+  }
+
+  let e2eDecision: EvaluatedE2EResult;
+  try {
+    e2eDecision = await evaluateDefaultOnE2E({
+      conv,
+      senderId: socket.userId,
+      isEncrypted,
+      sanitizedBody: sanitized,
+      envelope: hasSingleEnvelope ? envelope! : null,
+      envelopes: validEnvelopes.length > 0 ? validEnvelopes : null,
+      recipientEncryption: Array.isArray(recipientEncryption) ? recipientEncryption : null,
+      encryptionFallback: encryptionFallback ?? null,
+      redis: fastify.redis,
+      coreUrl: fastify.config.CORE_URL,
+      spacesUrl: fastify.config.SPACES_URL,
+      internalToken: fastify.config.INTERNAL_TOKEN,
+      logger: fastify.log,
+    });
+  } catch (err: unknown) {
+    const code = err instanceof ForbiddenError ? err.code : 'encryption_required';
+    const errMsg =
+      err instanceof Error
+        ? err.message
+        : 'This conversation is end-to-end encrypted. Plaintext messages are not allowed.';
+    socket.send(
+      JSON.stringify({
+        type: 'error',
+        payload: { code, message: errMsg },
         ...(ackId !== undefined ? { ackId } : {}),
       })
     );
@@ -477,13 +512,16 @@ export async function handleMessageSend(
           log: fastify.log,
         });
 
+    const storedPlainBody = e2eDecision.storePlaintextBody ? sanitized : null;
     const messageRecord = await fastify.repos.messages.insert({
       conversationId,
       senderId: socket.userId,
-      body: isEncrypted ? null : sanitized,
-      encrypted: isEncrypted,
-      envelope: isEncrypted ? (hasSingleEnvelope ? envelope : validEnvelopes[0]?.envelope ?? null) : null,
-      envelopes: isEncrypted && validEnvelopes.length > 0 ? validEnvelopes : null,
+      body: storedPlainBody,
+      encrypted: e2eDecision.storeEncrypted,
+      encryptionStatus: e2eDecision.encryptionStatus,
+      recipientEncryption: e2eDecision.recipientEncryption,
+      envelope: e2eDecision.storeEncrypted ? (hasSingleEnvelope ? envelope : validEnvelopes[0]?.envelope ?? null) : null,
+      envelopes: e2eDecision.storeEncrypted && validEnvelopes.length > 0 ? validEnvelopes : null,
       replyToId: replyToId || null,
       forwardedFromId: forwardOf ? forwardOf.messageId : null,
       forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -493,7 +531,7 @@ export async function handleMessageSend(
 
     await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
-    if (!isEncrypted) {
+    if (e2eDecision.encryptionStatus === 'plaintext') {
       try {
         await fastify.search.indexMessage({
           id: messageRecord.id,
@@ -514,7 +552,7 @@ export async function handleMessageSend(
       conversationId,
       lastMessageId: messageRecord.id,
       lastMessageAt: messageRecord.createdAt,
-      lastMessageBody: isEncrypted ? null : messageRecord.body,
+      lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : messageRecord.body,
       otherUserId: recipientId,
       unreadDelta: 0,
       isPending: true,
@@ -544,10 +582,14 @@ export async function handleMessageSend(
       id: messageRecord.id,
       conversationId: messageRecord.conversationId,
       senderId: messageRecord.senderId,
-      body: isEncrypted ? null : messageRecord.body,
-      encrypted: isEncrypted,
-      ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
-      ...(isEncrypted && messageRecord.envelopes?.length ? { envelopes: messageRecord.envelopes } : {}),
+      body: e2eDecision.encryptionStatus === 'encrypted' ? null : messageRecord.body,
+      encrypted: e2eDecision.storeEncrypted,
+      encryptionStatus: e2eDecision.encryptionStatus,
+      ...(messageRecord.recipientEncryption?.length
+        ? { recipientEncryption: messageRecord.recipientEncryption }
+        : {}),
+      ...(e2eDecision.storeEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
+      ...(e2eDecision.storeEncrypted && messageRecord.envelopes?.length ? { envelopes: messageRecord.envelopes } : {}),
       createdAt: messageRecord.createdAt.toISOString(),
       editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,
       deleted: messageRecord.deleted,
@@ -610,8 +652,12 @@ export async function handleMessageSend(
                 id: existing.id,
                 conversationId: existing.conversationId,
                 senderId: existing.senderId,
-                body: existing.encrypted ? null : existing.body,
+                body: existing.encryptionStatus === 'encrypted' ? null : existing.body,
                 encrypted: Boolean(existing.encrypted),
+                encryptionStatus: existing.encryptionStatus ?? (existing.encrypted ? 'encrypted' : 'plaintext'),
+                ...(existing.recipientEncryption?.length
+                  ? { recipientEncryption: existing.recipientEncryption }
+                  : {}),
                 ...(existing.encrypted && existing.envelope ? { envelope: existing.envelope } : {}),
                 ...(existing.encrypted && existing.envelopes?.length ? { envelopes: existing.envelopes } : {}),
                 createdAt: existing.createdAt.toISOString(),
@@ -712,13 +758,16 @@ export async function handleMessageSend(
       .catch(() => undefined);
   }
 
+  const storedPlainBody = e2eDecision.storePlaintextBody ? sanitized : null;
   const messageRecord = await fastify.repos.messages.insert({
     conversationId,
     senderId: socket.userId,
-    body: isEncrypted ? null : sanitized,
-    encrypted: isEncrypted,
-    envelope: isEncrypted ? (hasSingleEnvelope ? envelope : validEnvelopes[0]?.envelope ?? null) : null,
-    envelopes: isEncrypted && validEnvelopes.length > 0 ? validEnvelopes : null,
+    body: storedPlainBody,
+    encrypted: e2eDecision.storeEncrypted,
+    encryptionStatus: e2eDecision.encryptionStatus,
+    recipientEncryption: e2eDecision.recipientEncryption,
+    envelope: e2eDecision.storeEncrypted ? (hasSingleEnvelope ? envelope : validEnvelopes[0]?.envelope ?? null) : null,
+    envelopes: e2eDecision.storeEncrypted && validEnvelopes.length > 0 ? validEnvelopes : null,
     replyToId: replyToId || null,
     forwardedFromId: forwardOf ? forwardOf.messageId : null,
     forwardedFromSenderId: forwardOf ? forwardSenderId : null,
@@ -761,7 +810,7 @@ export async function handleMessageSend(
 
   await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
 
-  if (!isEncrypted) {
+  if (e2eDecision.encryptionStatus === 'plaintext') {
     try {
       await fastify.search.indexMessage({
         id: messageRecord.id,
@@ -782,7 +831,7 @@ export async function handleMessageSend(
       conversationId,
       lastMessageId: messageRecord.id,
       lastMessageAt: messageRecord.createdAt,
-      lastMessageBody: isEncrypted ? null : messageRecord.body,
+      lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : messageRecord.body,
       otherUserId: conv.kind === 'direct' ? (permittedRecipients[0] || null) : null,
       unreadDelta: 0,
     });
@@ -794,7 +843,7 @@ export async function handleMessageSend(
         conversationId,
         lastMessageId: messageRecord.id,
         lastMessageAt: messageRecord.createdAt,
-        lastMessageBody: isEncrypted ? null : messageRecord.body,
+        lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : messageRecord.body,
         otherUserId: conv.kind === 'direct' ? socket.userId : null,
         unreadDelta: 1,
       });
@@ -826,11 +875,15 @@ export async function handleMessageSend(
     id: messageRecord.id,
     conversationId: messageRecord.conversationId,
     senderId: messageRecord.senderId,
-    body: isEncrypted ? null : messageRecord.body,
-    encrypted: isEncrypted,
+    body: e2eDecision.encryptionStatus === 'encrypted' ? null : messageRecord.body,
+    encrypted: e2eDecision.storeEncrypted,
+    encryptionStatus: e2eDecision.encryptionStatus,
+    ...(messageRecord.recipientEncryption?.length
+      ? { recipientEncryption: messageRecord.recipientEncryption }
+      : {}),
     ...(isGroupEncrypted ? { group_encrypted: true } : {}),
-    ...(isEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
-    ...(isEncrypted && messageRecord.envelopes?.length ? { envelopes: messageRecord.envelopes } : {}),
+    ...(e2eDecision.storeEncrypted && messageRecord.envelope ? { envelope: messageRecord.envelope } : {}),
+    ...(e2eDecision.storeEncrypted && messageRecord.envelopes?.length ? { envelopes: messageRecord.envelopes } : {}),
     createdAt: messageRecord.createdAt.toISOString(),
     editedAt: messageRecord.editedAt ? messageRecord.editedAt.toISOString() : null,
     deleted: messageRecord.deleted,
