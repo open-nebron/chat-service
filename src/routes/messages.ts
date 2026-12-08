@@ -16,6 +16,7 @@ import { capture } from '../lib/analytics.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../lib/mention-parser.js';
 import { emitMentionEvents } from '../lib/mention-events.js';
+import { emitMessageCreatedEvent } from '../lib/message-events.js';
 import { getCachedUserProfile, getUserPreferredLanguage } from '../lib/profile-cache.js';
 import {
   fetchSpaceEmojisMap,
@@ -955,6 +956,22 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         log: request.log,
       });
 
+      if (!isSpaceConversationKind(conv.kind) && permittedRecipients.length > 0) {
+        await emitMessageCreatedEvent({
+          redis: fastify.redis,
+          eventsStream: fastify.config.EVENTS_STREAM,
+          messageId: message.id,
+          conversationId: id,
+          conversationName: conv.name ?? null,
+          senderId: currentUserId,
+          recipientIds: permittedRecipients,
+          encrypted: isEncrypted,
+          bodyPreview: isEncrypted ? null : sanitized.slice(0, 120),
+          createdAt: message.createdAt,
+          log: request.log,
+        });
+      }
+
       capture(currentUserId, 'message_sent', { conversationId: id, messageId: message.id, type: message.kind || 'text' });
 
       return reply.status(201).send({
@@ -1229,6 +1246,22 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           );
         } catch (err: unknown) {
           request.log.warn({ err: (err as Error).message }, 'Failed publishing sticker message to Redis');
+        }
+
+        if (!isSpaceConversationKind(conv.kind) && permittedRecipients.length > 0) {
+          await emitMessageCreatedEvent({
+            redis: fastify.redis,
+            eventsStream: fastify.config.EVENTS_STREAM,
+            messageId: message.id,
+            conversationId: id,
+            conversationName: conv.name ?? null,
+            senderId: currentUserId,
+            recipientIds: permittedRecipients,
+            encrypted: false,
+            bodyPreview: 'Sent a sticker',
+            createdAt: message.createdAt,
+            log: request.log,
+          });
         }
       }
 

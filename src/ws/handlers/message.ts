@@ -13,6 +13,7 @@ import { capture } from '../../lib/analytics.js';
 import { recordMessageLiveStats } from '../../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../../lib/mention-parser.js';
 import { emitMentionEvents } from '../../lib/mention-events.js';
+import { emitMessageCreatedEvent } from '../../lib/message-events.js';
 import { evaluateDefaultOnE2E, type EvaluatedE2EResult } from '../../lib/e2e-enforcement.js';
 import { ForbiddenError } from '../../lib/errors.js';
 
@@ -931,6 +932,22 @@ export async function handleMessageSend(
     bodyPreview: sanitized.slice(0, 120),
     log: fastify.log,
   });
+
+  if (!isSpaceConversationKind(conv.kind) && permittedRecipients.length > 0) {
+    await emitMessageCreatedEvent({
+      redis: fastify.redis,
+      eventsStream: fastify.config.EVENTS_STREAM,
+      messageId: messageRecord.id,
+      conversationId,
+      conversationName: conv.name ?? null,
+      senderId: socket.userId,
+      recipientIds: permittedRecipients,
+      encrypted: e2eDecision.encryptionStatus === 'encrypted',
+      bodyPreview: e2eDecision.encryptionStatus === 'encrypted' ? null : sanitized.slice(0, 120),
+      createdAt: messageRecord.createdAt,
+      log: fastify.log,
+    });
+  }
 
   // Ack sender with delivered: true
   socket.send(
