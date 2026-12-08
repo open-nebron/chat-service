@@ -45,6 +45,8 @@ export interface Message {
   recipientEncryption?: RecipientEncryptionEntry[] | null;
   envelope?: MessageEnvelope | null;
   envelopes?: MultiDeviceEnvelopeEntry[] | null;
+  components?: Array<Record<string, unknown>> | null;
+  interactionId?: string | null;
 }
 
 export interface InsertMessageParams {
@@ -62,6 +64,8 @@ export interface InsertMessageParams {
   recipientEncryption?: RecipientEncryptionEntry[] | null;
   envelope?: MessageEnvelope | null;
   envelopes?: MultiDeviceEnvelopeEntry[] | null;
+  components?: Array<Record<string, unknown>> | null;
+  interactionId?: string | null;
 }
 
 export interface MentionIndexRow {
@@ -126,9 +130,15 @@ export class MessagesRepository {
     const storedRecipientEncJson = storedRecipientEnc
       ? JSON.stringify(storedRecipientEnc)
       : null;
+    const storedComponents =
+      !isEncrypted && Array.isArray(params.components) && params.components.length > 0
+        ? params.components
+        : null;
+    const storedComponentsJson = storedComponents ? JSON.stringify(storedComponents) : null;
+    const storedInteractionId = params.interactionId ?? null;
 
     await this.client.execute(
-      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO messages (conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption, components, interaction_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         convUuid,
         messageId,
@@ -151,6 +161,8 @@ export class MessagesRepository {
         storedEnvelopesJson,
         encryptionStatus,
         storedRecipientEncJson,
+        storedComponentsJson,
+        storedInteractionId,
       ],
       { prepare: true }
     );
@@ -189,6 +201,8 @@ export class MessagesRepository {
       recipientEncryption: storedRecipientEnc,
       envelope: primaryEnvelope,
       envelopes: storedEnvelopes,
+      components: storedComponents,
+      interactionId: storedInteractionId,
     };
   }
 
@@ -202,7 +216,7 @@ export class MessagesRepository {
 
     if (before) {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption, components, interaction_id FROM messages WHERE conversation_id = ? AND message_id < ? LIMIT ?';
       params = [
         cassandra.types.Uuid.fromString(conversationId),
         cassandra.types.TimeUuid.fromString(before),
@@ -210,7 +224,7 @@ export class MessagesRepository {
       ];
     } else {
       query =
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption FROM messages WHERE conversation_id = ? LIMIT ?';
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption, components, interaction_id FROM messages WHERE conversation_id = ? LIMIT ?';
       params = [cassandra.types.Uuid.fromString(conversationId), limit];
     }
 
@@ -254,6 +268,15 @@ export class MessagesRepository {
         parsedRecipientEnc = null;
       }
     }
+    let parsedComponents: Array<Record<string, unknown>> | null = null;
+    if (!isEncrypted && typeof row.components === 'string' && row.components.length > 0) {
+      try {
+        const arr = JSON.parse(row.components);
+        if (Array.isArray(arr)) parsedComponents = arr as Array<Record<string, unknown>>;
+      } catch {
+        parsedComponents = null;
+      }
+    }
     return {
       id: row.message_id.toString(),
       conversationId: row.conversation_id.toString(),
@@ -276,6 +299,8 @@ export class MessagesRepository {
       recipientEncryption: parsedRecipientEnc,
       envelope: parsedEnvelope,
       envelopes: parsedEnvelopes,
+      components: parsedComponents,
+      interactionId: typeof row.interaction_id === 'string' ? row.interaction_id : null,
     };
   }
 
@@ -284,7 +309,7 @@ export class MessagesRepository {
       const convUuid = cassandra.types.Uuid.fromString(conversationId);
       const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
       const result = await this.client.execute(
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption FROM messages WHERE conversation_id = ? AND message_id = ?',
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption, components, interaction_id FROM messages WHERE conversation_id = ? AND message_id = ?',
         [convUuid, msgUuid],
         { prepare: true }
       );
@@ -304,7 +329,7 @@ export class MessagesRepository {
     try {
       const msgUuid = cassandra.types.TimeUuid.fromString(messageId);
       const result = await this.client.execute(
-        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption FROM messages WHERE message_id = ? LIMIT 1 ALLOW FILTERING',
+        'SELECT conversation_id, message_id, sender_id, body, created_at, edited_at, deleted, edit_count, reply_to_id, forwarded_from_id, forwarded_from_sender_id, forwarded_from_conversation_id, kind, mentions, pinned_at, pinned_by, encrypted, envelope, envelopes, encryption_status, recipient_encryption, components, interaction_id FROM messages WHERE message_id = ? LIMIT 1 ALLOW FILTERING',
         [msgUuid],
         { prepare: true }
       );
@@ -459,20 +484,38 @@ export class MessagesRepository {
     conversationId: string,
     messageId: string,
     newBody: string,
-    editCount: number
+    editCount: number,
+    components?: Array<Record<string, unknown>> | null
   ): Promise<Message> {
     const now = new Date();
-    await this.client.execute(
-      'UPDATE messages SET body = ?, edited_at = ?, edit_count = ? WHERE conversation_id = ? AND message_id = ?',
-      [
-        newBody,
-        now,
-        editCount,
-        cassandra.types.Uuid.fromString(conversationId),
-        cassandra.types.TimeUuid.fromString(messageId),
-      ],
-      { prepare: true }
-    );
+    if (components !== undefined) {
+      const componentsJson =
+        Array.isArray(components) && components.length > 0 ? JSON.stringify(components) : null;
+      await this.client.execute(
+        'UPDATE messages SET body = ?, edited_at = ?, edit_count = ?, components = ? WHERE conversation_id = ? AND message_id = ?',
+        [
+          newBody,
+          now,
+          editCount,
+          componentsJson,
+          cassandra.types.Uuid.fromString(conversationId),
+          cassandra.types.TimeUuid.fromString(messageId),
+        ],
+        { prepare: true }
+      );
+    } else {
+      await this.client.execute(
+        'UPDATE messages SET body = ?, edited_at = ?, edit_count = ? WHERE conversation_id = ? AND message_id = ?',
+        [
+          newBody,
+          now,
+          editCount,
+          cassandra.types.Uuid.fromString(conversationId),
+          cassandra.types.TimeUuid.fromString(messageId),
+        ],
+        { prepare: true }
+      );
+    }
 
     const updated = await this.getById(conversationId, messageId);
     if (!updated) {

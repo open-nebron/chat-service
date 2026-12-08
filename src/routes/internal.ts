@@ -871,6 +871,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     botName: z.string().optional(),
     botAvatarUrl: z.string().nullable().optional(),
     interactionId: z.string().optional(),
+    ephemeral: z.boolean().optional().default(false),
+    targetUserId: z.string().optional(),
   });
 
   fastify.post('/internal/bot/channels/:conversationId/messages', async (request, reply) => {
@@ -887,7 +889,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const { senderId, content, embeds, components, botName, botAvatarUrl, interactionId } = parsed.data;
+    const { senderId, content, embeds, components, botName, botAvatarUrl, interactionId, ephemeral, targetUserId } = parsed.data;
     if (!content.trim() && !(embeds && embeds.length > 0) && !(components && components.length > 0)) {
       return reply.status(400).send({
         error: { code: 'empty_message', message: 'Message must include content, embeds, or components' },
@@ -924,12 +926,57 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
         })
       : content;
 
+    // Ephemeral replies are sent ONLY to ws:user:{targetUserId} and never saved publicly or broadcast to ws:conv
+    if (ephemeral && targetUserId) {
+      const ephemeralMessage = {
+        id: `eph-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        conversationId,
+        senderId,
+        isBot: true,
+        botName: botName ?? null,
+        botAvatarUrl: botAvatarUrl ?? null,
+        body: storedBody,
+        content,
+        ephemeral: true,
+        targetUserId,
+        ...(embeds && embeds.length > 0 ? { embeds } : {}),
+        ...(components && components.length > 0 ? { components } : {}),
+        ...(interactionId ? { interactionId } : {}),
+        createdAt: new Date().toISOString(),
+        editedAt: null,
+        deleted: false,
+        reactions: [],
+        kind: 'bot',
+        pinnedAt: null,
+        pinnedBy: null,
+        mentions: [],
+      };
+
+      await fastify.redis
+        .publish(
+          `ws:user:${targetUserId}`,
+          JSON.stringify({
+            type: 'message.new',
+            payload: {
+              message: ephemeralMessage,
+              senderId,
+              ephemeral: true,
+            },
+          })
+        )
+        .catch(() => {});
+
+      return reply.status(201).send({ data: ephemeralMessage });
+    }
+
     const message = await fastify.repos.messages.insert({
       conversationId,
       senderId,
       body: storedBody,
       kind: 'bot',
       mentions: [],
+      components: components ?? null,
+      interactionId: interactionId ?? null,
     });
 
     await recordMessageLiveStats(fastify.redis, conversationId, message.id).catch(() => {});
@@ -970,6 +1017,38 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     return reply.status(201).send({ data: formatted });
+  });
+
+  // POST /internal/bot/modals — delivers a MODAL_SUBMIT prompt ONLY to targetUserId via ws:user:{id}
+  fastify.post('/internal/bot/modals', async (request, reply) => {
+    const schema = z.object({
+      targetUserId: z.string().min(1),
+      interactionId: z.string().min(1),
+      botId: z.string().min(1),
+      botName: z.string().optional(),
+      conversationId: z.string().min(1),
+      customId: z.string().min(1),
+      title: z.string().min(1),
+      fields: z.array(z.record(z.string(), z.unknown())).min(1).max(5),
+    });
+    const parsed = schema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    await fastify.redis
+      .publish(
+        `ws:user:${parsed.data.targetUserId}`,
+        JSON.stringify({
+          type: 'bot.modal.open',
+          payload: parsed.data,
+        })
+      )
+      .catch(() => {});
+
+    return reply.status(202).send({ queued: true });
   });
 
   // PATCH /internal/bot/channels/:conversationId/messages/:messageId
@@ -1027,7 +1106,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       conversationId,
       messageId,
       storedBody,
-      (existing.editCount ?? 0) + 1
+      (existing.editCount ?? 0) + 1,
+      components ?? null
     );
 
     const formatted = {

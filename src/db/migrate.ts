@@ -129,6 +129,8 @@ export async function runMigrations(
         envelopes       text,
         encryption_status text,
         recipient_encryption text,
+        components      text,
+        interaction_id  text,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -213,6 +215,18 @@ export async function runMigrations(
 
     try {
       await client.execute(`ALTER TABLE "${keyspace}".messages ADD recipient_encryption text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD components text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD interaction_id text`);
     } catch {
       // Ignore if column already exists
     }

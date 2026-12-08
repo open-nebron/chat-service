@@ -375,6 +375,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
               : undefined,
             reactions,
             kind: m.kind || undefined,
+            ...(m.kind === 'bot' ? { isBot: true } : {}),
+            ...(m.components && m.components.length > 0 ? { components: m.components } : {}),
+            ...(m.interactionId ? { interactionId: m.interactionId } : {}),
             ...(resolvedEmojis.length > 0 ? { resolvedEmojis } : {}),
             ...(threadSummary ? { threadSummary } : {}),
           };
@@ -1709,6 +1712,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           : undefined,
         reactions,
         kind: m.kind || undefined,
+        ...(m.kind === 'bot' ? { isBot: true } : {}),
+        ...(m.components && m.components.length > 0 ? { components: m.components } : {}),
+        ...(m.interactionId ? { interactionId: m.interactionId } : {}),
       };
 
       return reply.status(200).send({
