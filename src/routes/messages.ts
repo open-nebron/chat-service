@@ -1901,6 +1901,28 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
+      try {
+        await fastify.redis.xadd(
+          fastify.config.EVENTS_STREAM,
+          '*',
+          'type',
+          'chat.message.deleted',
+          'payload',
+          JSON.stringify({
+            conversationId: id,
+            messageId,
+            deletedBy: currentUserId,
+            spaceId: conv.spaceId ?? null,
+            channelId: conv.channelId ?? null,
+            recipientIds: conv.memberIds ?? [],
+            encrypted: Boolean(conv.encryptionLocked),
+            at: new Date().toISOString(),
+          })
+        );
+      } catch (err: unknown) {
+        request.log.warn({ err: (err as Error).message }, 'Failed publishing chat.message.deleted to nebron.events');
+      }
+
       capture(currentUserId, 'message_deleted', { conversationId: id, messageId });
 
       return reply.status(204).send();
@@ -2055,7 +2077,11 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             conversationId: id,
             messageId,
             senderId: currentUserId,
-            body: updated.body,
+            body: conv.encryptionLocked ? null : updated.body,
+            encrypted: Boolean(conv.encryptionLocked),
+            spaceId: conv.spaceId ?? null,
+            channelId: conv.channelId ?? null,
+            recipientIds: conv.memberIds ?? [],
             editedAt: updated.editedAt ? updated.editedAt.toISOString() : new Date().toISOString(),
           })
         );
