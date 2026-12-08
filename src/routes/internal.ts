@@ -834,4 +834,263 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(201).send({ data: formatted });
     }
   );
+
+  // GET /internal/conversations/:conversationId
+  fastify.get('/internal/conversations/:conversationId', async (request, reply) => {
+    const { conversationId } = request.params as { conversationId: string };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+      });
+    }
+    const conv = await fastify.repos.conversations.getById(conversationId);
+    if (!conv) {
+      return reply.status(404).send({
+        error: { code: 'conversation_not_found', message: 'Conversation not found' },
+      });
+    }
+    return reply.status(200).send({
+      conversation: {
+        id: conv.id,
+        kind: conv.kind,
+        name: conv.name ?? null,
+        spaceId: conv.spaceId ?? null,
+        channelId: conv.channelId ?? null,
+        memberIds: conv.memberIds ?? [],
+        encryptionLocked: Boolean(conv.encryptionLocked),
+      },
+    });
+  });
+
+  // POST /internal/bot/channels/:conversationId/messages
+  const botMessageCreateSchema = z.object({
+    senderId: z.string().min(1),
+    content: z.string().max(4000).optional().default(''),
+    embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    botName: z.string().optional(),
+    botAvatarUrl: z.string().nullable().optional(),
+    interactionId: z.string().optional(),
+  });
+
+  fastify.post('/internal/bot/channels/:conversationId/messages', async (request, reply) => {
+    const { conversationId } = request.params as { conversationId: string };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+      });
+    }
+    const parsed = botMessageCreateSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const { senderId, content, embeds, components, botName, botAvatarUrl, interactionId } = parsed.data;
+    if (!content.trim() && !(embeds && embeds.length > 0) && !(components && components.length > 0)) {
+      return reply.status(400).send({
+        error: { code: 'empty_message', message: 'Message must include content, embeds, or components' },
+      });
+    }
+
+    const conv = await fastify.repos.conversations.getById(conversationId);
+    if (!conv) {
+      return reply.status(404).send({
+        error: { code: 'conversation_not_found', message: 'Conversation not found' },
+      });
+    }
+
+    if (conv.encryptionLocked) {
+      return reply.status(403).send({
+        error: {
+          code: 'channel_encrypted',
+          message: 'Bots cannot send messages to E2E encrypted channels',
+        },
+      });
+    }
+
+    const hasRichPayload = Boolean((embeds && embeds.length > 0) || (components && components.length > 0));
+    const storedBody = hasRichPayload
+      ? JSON.stringify({
+          type: 'bot_message',
+          text: content,
+          embeds: embeds ?? [],
+          components: components ?? [],
+          isBot: true,
+          botName: botName ?? null,
+          botAvatarUrl: botAvatarUrl ?? null,
+          interactionId: interactionId ?? null,
+        })
+      : content;
+
+    const message = await fastify.repos.messages.insert({
+      conversationId,
+      senderId,
+      body: storedBody,
+      kind: 'bot',
+      mentions: [],
+    });
+
+    await recordMessageLiveStats(fastify.redis, conversationId, message.id).catch(() => {});
+
+    const formatted = {
+      id: message.id,
+      conversationId: message.conversationId,
+      senderId: message.senderId,
+      isBot: true,
+      body: message.body,
+      content,
+      ...(embeds && embeds.length > 0 ? { embeds } : {}),
+      ...(components && components.length > 0 ? { components } : {}),
+      ...(interactionId ? { interactionId } : {}),
+      createdAt: message.createdAt.toISOString(),
+      editedAt: null,
+      deleted: false,
+      reactions: [],
+      kind: 'bot',
+      pinnedAt: null,
+      pinnedBy: null,
+      mentions: [],
+    };
+
+    try {
+      await fastify.redis.publish(
+        `ws:conv:${conversationId}`,
+        JSON.stringify({
+          type: 'message.new',
+          payload: {
+            message: formatted,
+            senderId,
+          },
+        })
+      );
+    } catch {
+      // Non-blocking WS publish
+    }
+
+    return reply.status(201).send({ data: formatted });
+  });
+
+  // PATCH /internal/bot/channels/:conversationId/messages/:messageId
+  const botMessageEditSchema = z.object({
+    senderId: z.string().min(1),
+    content: z.string().max(4000).optional(),
+    embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  });
+
+  fastify.patch('/internal/bot/channels/:conversationId/messages/:messageId', async (request, reply) => {
+    const { conversationId, messageId } = request.params as {
+      conversationId: string;
+      messageId: string;
+    };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+      });
+    }
+    const parsed = botMessageEditSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const existing = await fastify.repos.messages.getById(conversationId, messageId);
+    if (!existing || existing.deleted) {
+      return reply.status(404).send({
+        error: { code: 'message_not_found', message: 'Message not found' },
+      });
+    }
+    if (existing.senderId !== parsed.data.senderId) {
+      return reply.status(403).send({
+        error: { code: 'not_message_owner', message: 'Bots can only edit their own messages' },
+      });
+    }
+
+    const content = parsed.data.content ?? '';
+    const embeds = parsed.data.embeds;
+    const components = parsed.data.components;
+    const hasRichPayload = Boolean((embeds && embeds.length > 0) || (components && components.length > 0));
+    const storedBody = hasRichPayload
+      ? JSON.stringify({
+          type: 'bot_message',
+          text: content,
+          embeds: embeds ?? [],
+          components: components ?? [],
+          isBot: true,
+        })
+      : content;
+
+    const updated = await fastify.repos.messages.updateBody(
+      conversationId,
+      messageId,
+      storedBody,
+      (existing.editCount ?? 0) + 1
+    );
+
+    const formatted = {
+      id: updated.id,
+      conversationId: updated.conversationId,
+      senderId: updated.senderId,
+      isBot: true,
+      body: updated.body,
+      content,
+      ...(embeds && embeds.length > 0 ? { embeds } : {}),
+      ...(components && components.length > 0 ? { components } : {}),
+      createdAt: updated.createdAt.toISOString(),
+      editedAt: updated.editedAt ? updated.editedAt.toISOString() : new Date().toISOString(),
+      editCount: updated.editCount ?? 1,
+      deleted: updated.deleted,
+    };
+
+    await fastify.redis
+      .publish(
+        `ws:conv:${conversationId}`,
+        JSON.stringify({
+          type: 'message.edited',
+          payload: {
+            conversationId,
+            message: formatted,
+          },
+        })
+      )
+      .catch(() => {});
+
+    return reply.status(200).send({ data: formatted });
+  });
+
+  // POST /internal/bot/channels/:conversationId/typing
+  fastify.post('/internal/bot/channels/:conversationId/typing', async (request, reply) => {
+    const { conversationId } = request.params as { conversationId: string };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+      });
+    }
+    const parsed = z.object({ senderId: z.string().min(1) }).safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    await fastify.redis
+      .publish(
+        `ws:conv:${conversationId}`,
+        JSON.stringify({
+          type: 'typing.update',
+          payload: {
+            conversationId,
+            userId: parsed.data.senderId,
+            isBot: true,
+            isTyping: true,
+          },
+        })
+      )
+      .catch(() => {});
+
+    return reply.status(204).send();
+  });
 };
