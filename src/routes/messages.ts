@@ -2321,6 +2321,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
     const now = new Date();
     const reactionPayload = {
       conversationId: id,
+      ...(conv.spaceId ? { spaceId: conv.spaceId } : {}),
+      ...(conv.encryptionLocked ? { encrypted: true } : {}),
       messageId,
       emoji,
       userId: currentUserId,
@@ -2430,6 +2432,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
     const reactionPayload = {
       conversationId: id,
+      ...(conv.spaceId ? { spaceId: conv.spaceId } : {}),
+      ...(conv.encryptionLocked ? { encrypted: true } : {}),
       messageId,
       emoji,
       userId: currentUserId,
