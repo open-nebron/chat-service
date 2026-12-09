@@ -863,6 +863,13 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // POST /internal/bot/channels/:conversationId/messages
+  const botAttachmentSchema = z.object({
+    fileKey: z.string().min(1),
+    filename: z.string().min(1),
+    contentType: z.string().optional(),
+    size: z.number().optional(),
+  });
+
   const botMessageCreateSchema = z.object({
     senderId: z.string().min(1),
     content: z.string().max(4000).optional().default(''),
@@ -870,6 +877,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    attachments: z.array(botAttachmentSchema).max(10).optional(),
     botName: z.string().optional(),
     botAvatarUrl: z.string().nullable().optional(),
     interactionId: z.string().optional(),
@@ -892,13 +900,30 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const { senderId, content, botName, botAvatarUrl, interactionId, replyToId, ephemeral, targetUserId } =
-      parsed.data;
+    const {
+      senderId,
+      content,
+      attachments,
+      botName,
+      botAvatarUrl,
+      interactionId,
+      replyToId,
+      ephemeral,
+      targetUserId,
+    } = parsed.data;
     const cards = parsed.data.cards ?? parsed.data.embeds;
     const panels = parsed.data.panels ?? parsed.data.components;
-    if (!content.trim() && !(cards && cards.length > 0) && !(panels && panels.length > 0)) {
+    if (
+      !content.trim() &&
+      !(cards && cards.length > 0) &&
+      !(panels && panels.length > 0) &&
+      !(attachments && attachments.length > 0)
+    ) {
       return reply.status(400).send({
-        error: { code: 'empty_message', message: 'Message must include content, cards, or panels' },
+        error: {
+          code: 'empty_message',
+          message: 'Message must include content, cards, panels, or attachments',
+        },
       });
     }
 
@@ -918,13 +943,18 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const hasRichPayload = Boolean((cards && cards.length > 0) || (panels && panels.length > 0));
+    const hasRichPayload = Boolean(
+      (cards && cards.length > 0) ||
+        (panels && panels.length > 0) ||
+        (attachments && attachments.length > 0)
+    );
     const storedBody = hasRichPayload
       ? JSON.stringify({
           type: 'bot_message',
           text: content,
           cards: cards ?? [],
           panels: panels ?? [],
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
           isBot: true,
           botName: botName ?? null,
           botAvatarUrl: botAvatarUrl ?? null,
@@ -947,6 +977,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
         targetUserId,
         ...(cards && cards.length > 0 ? { cards } : {}),
         ...(panels && panels.length > 0 ? { panels } : {}),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
         ...(interactionId ? { interactionId } : {}),
         ...(replyToId ? { replyToId, message_reference: { message_id: replyToId } } : {}),
         createdAt: new Date().toISOString(),
@@ -1014,6 +1045,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       content,
       ...(cards && cards.length > 0 ? { cards } : {}),
       ...(panels && panels.length > 0 ? { panels } : {}),
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(interactionId ? { interactionId } : {}),
       ...(message.replyToId
         ? {
@@ -1381,7 +1413,15 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const { senderId, content, botName, botAvatarUrl, interactionId, replyToId } = parsed.data;
+    const {
+      senderId,
+      content,
+      attachments,
+      botName,
+      botAvatarUrl,
+      interactionId,
+      replyToId,
+    } = parsed.data;
     if (!isValidUuid(senderId)) {
       return reply.status(400).send({
         error: { code: 'invalid_uuid', message: 'Invalid bot senderId' },
@@ -1411,13 +1451,18 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const hasRichPayload = Boolean((cards && cards.length > 0) || (panels && panels.length > 0));
+    const hasRichPayload = Boolean(
+      (cards && cards.length > 0) ||
+        (panels && panels.length > 0) ||
+        (attachments && attachments.length > 0)
+    );
     const storedBody = hasRichPayload
       ? JSON.stringify({
           type: 'bot_message',
           text: content,
           cards: cards ?? [],
           panels: panels ?? [],
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
           isBot: true,
           botName: botName ?? null,
           botAvatarUrl: botAvatarUrl ?? null,
@@ -1460,6 +1505,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       content,
       ...(cards && cards.length > 0 ? { cards } : {}),
       ...(panels && panels.length > 0 ? { panels } : {}),
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(interactionId ? { interactionId } : {}),
       ...(message.replyToId
         ? { replyToId: message.replyToId, message_reference: { message_id: message.replyToId } }
@@ -1566,7 +1612,229 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
         )
         .catch(() => {});
 
+      await fastify.redis
+        .xadd(
+          'nebron.events',
+          '*',
+          'event',
+          JSON.stringify({
+            type: 'chat.thread.created',
+            payload: {
+              threadId: meta.threadConversationId,
+              parentConversationId: meta.parentConversationId,
+              parentMessageId: meta.parentMessageId,
+              spaceId: conv.spaceId,
+              channelId: conv.channelId,
+              createdBy: meta.createdBy,
+              title: meta.title,
+              archived: Boolean(meta.archivedAt),
+              locked: Boolean(meta.locked),
+              autoArchiveMinutes: meta.autoArchiveMinutes,
+              at: meta.createdAt.toISOString(),
+            },
+          })
+        )
+        .catch(() => {});
+
       return reply.status(201).send({ thread: meta });
     }
   );
+
+  // PATCH /internal/bot/threads/:threadId — Archive, unarchive, lock, or unlock a thread
+  fastify.patch('/internal/bot/threads/:threadId', async (request, reply) => {
+    const { threadId } = request.params as { threadId: string };
+    if (!isValidUuid(threadId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid threadId' },
+      });
+    }
+
+    const parsed = z
+      .object({
+        senderId: z.string().min(1),
+        archived: z.boolean().optional(),
+        locked: z.boolean().optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const conv = await fastify.repos.conversations.getById(threadId);
+    if (!conv) {
+      return reply.status(404).send({
+        error: { code: 'thread_not_found', message: 'Thread not found' },
+      });
+    }
+    if (conv.encryptionLocked) {
+      return reply.status(403).send({
+        error: {
+          code: 'channel_encrypted',
+          message: 'Bots cannot manage threads in E2E encrypted channels',
+        },
+      });
+    }
+
+    const updated = await fastify.repos.threads.updateState(threadId, {
+      archived: parsed.data.archived,
+      locked: parsed.data.locked,
+    });
+    if (!updated) {
+      return reply.status(404).send({
+        error: { code: 'thread_not_found', message: 'Thread metadata not found' },
+      });
+    }
+
+    await fastify.redis
+      .publish(
+        `ws:conv:${updated.parentConversationId}`,
+        JSON.stringify({
+          type: 'thread.updated',
+          payload: { conversationId: updated.parentConversationId, thread: updated },
+        })
+      )
+      .catch(() => {});
+
+    await fastify.redis
+      .xadd(
+        'nebron.events',
+        '*',
+        'event',
+        JSON.stringify({
+          type: 'chat.thread.updated',
+          payload: {
+            threadId: updated.threadConversationId,
+            parentConversationId: updated.parentConversationId,
+            parentMessageId: updated.parentMessageId,
+            spaceId: conv.spaceId ?? null,
+            channelId: conv.channelId ?? null,
+            actorId: parsed.data.senderId,
+            title: updated.title,
+            archived: Boolean(updated.archivedAt),
+            archivedAt: updated.archivedAt ? updated.archivedAt.toISOString() : null,
+            locked: Boolean(updated.locked),
+            at: new Date().toISOString(),
+          },
+        })
+      )
+      .catch(() => {});
+
+    return reply.send({
+      thread: {
+        ...updated,
+        archived: Boolean(updated.archivedAt),
+      },
+    });
+  });
+
+  // POST /internal/user-app/channels/:conversationId/messages — Send message as user via delegated User App (blocked if E2E)
+  fastify.post('/internal/user-app/channels/:conversationId/messages', async (request, reply) => {
+    const { conversationId } = request.params as { conversationId: string };
+    if (!isValidUuid(conversationId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+      });
+    }
+
+    const parsed = botMessageCreateSchema
+      .extend({
+        viaBotId: z.string().min(1),
+        viaBotName: z.string().nullable().optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const { senderId, viaBotId, viaBotName, content, replyToId } = parsed.data;
+    const cards = parsed.data.cards ?? parsed.data.embeds;
+    const panels = parsed.data.panels ?? parsed.data.components;
+    if (!content.trim() && !(cards && cards.length > 0) && !(panels && panels.length > 0)) {
+      return reply.status(400).send({
+        error: { code: 'empty_message', message: 'Message must include content, cards, or panels' },
+      });
+    }
+
+    const conv = await fastify.repos.conversations.getById(conversationId);
+    if (!conv) {
+      return reply.status(404).send({
+        error: { code: 'conversation_not_found', message: 'Conversation not found' },
+      });
+    }
+
+    if (conv.encryptionLocked) {
+      return reply.status(403).send({
+        error: {
+          code: 'channel_encrypted',
+          message: 'User Apps cannot send messages to E2E encrypted channels or DMs',
+        },
+      });
+    }
+
+    const hasRichPayload = Boolean((cards && cards.length > 0) || (panels && panels.length > 0));
+    const storedBody = hasRichPayload
+      ? JSON.stringify({
+          type: 'user_app_message',
+          text: content,
+          cards: cards ?? [],
+          panels: panels ?? [],
+          viaBotId,
+          viaBotName: viaBotName ?? null,
+        })
+      : content;
+
+    const message = await fastify.repos.messages.insert({
+      conversationId,
+      senderId,
+      body: storedBody,
+      kind: 'text',
+      mentions: [],
+      replyToId: replyToId || null,
+      components: panels ?? null,
+    });
+
+    await recordMessageLiveStats(fastify.redis, conversationId, message.id).catch(() => {});
+
+    const formatted = {
+      id: message.id,
+      conversationId: message.conversationId,
+      senderId: message.senderId,
+      viaBotId,
+      viaBotName: viaBotName ?? null,
+      body: message.body,
+      content,
+      ...(cards && cards.length > 0 ? { cards } : {}),
+      ...(panels && panels.length > 0 ? { panels } : {}),
+      ...(message.replyToId
+        ? { replyToId: message.replyToId, message_reference: { message_id: message.replyToId } }
+        : {}),
+      createdAt: message.createdAt.toISOString(),
+      editedAt: null,
+      deleted: false,
+      reactions: [],
+      kind: 'text',
+      pinnedAt: null,
+      pinnedBy: null,
+      mentions: [],
+    };
+
+    await fastify.redis
+      .publish(
+        `ws:conv:${conversationId}`,
+        JSON.stringify({
+          type: 'message.new',
+          payload: {
+            message: formatted,
+            senderId,
+          },
+        })
+      )
+      .catch(() => {});
+
+    return reply.status(201).send({ data: formatted });
+  });
 };

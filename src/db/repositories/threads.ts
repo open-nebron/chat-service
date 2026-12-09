@@ -8,6 +8,7 @@ export interface ThreadMetadata {
   createdBy: string;
   createdAt: Date;
   archivedAt: Date | null;
+  locked: boolean;
   autoArchiveMinutes: number;
   title: string | null;
   tags: string[];
@@ -46,6 +47,7 @@ function mapThreadRow(row: any): ThreadMetadata {
         ? row.archived_at
         : new Date(row.archived_at)
       : null,
+    locked: Boolean(row.locked),
     autoArchiveMinutes: typeof row.auto_archive_minutes === 'number' ? row.auto_archive_minutes : 10080,
     title: row.title ?? null,
     tags: Array.isArray(row.tags) ? row.tags : [],
@@ -103,6 +105,7 @@ export class ThreadsRepository {
       createdBy: params.createdBy,
       createdAt: now,
       archivedAt: null,
+      locked: false,
       autoArchiveMinutes,
       title: params.title ?? null,
       tags,
@@ -115,7 +118,7 @@ export class ThreadsRepository {
   async getByThreadId(threadConversationId: string): Promise<ThreadMetadata | null> {
     const res = await this.client.execute(
       `SELECT thread_conversation_id, parent_conversation_id, parent_message_id,
-              created_by, created_at, archived_at, auto_archive_minutes,
+              created_by, created_at, archived_at, locked, auto_archive_minutes,
               title, tags, last_message_at, message_count, participant_ids
        FROM thread_metadata WHERE thread_conversation_id = ?`,
       [cassandra.types.Uuid.fromString(threadConversationId)],
@@ -136,7 +139,7 @@ export class ThreadsRepository {
   async listByParent(parentConversationId: string): Promise<ThreadMetadata[]> {
     const res = await this.client.execute(
       `SELECT thread_conversation_id, parent_conversation_id, parent_message_id,
-              created_by, created_at, archived_at, auto_archive_minutes,
+              created_by, created_at, archived_at, locked, auto_archive_minutes,
               title, tags, last_message_at, message_count, participant_ids
        FROM thread_metadata WHERE parent_conversation_id = ?`,
       [cassandra.types.Uuid.fromString(parentConversationId)],
@@ -181,6 +184,31 @@ export class ThreadsRepository {
       [archivedAt, cassandra.types.Uuid.fromString(threadConversationId)],
       { prepare: true }
     );
+    return this.getByThreadId(threadConversationId);
+  }
+
+  async updateState(
+    threadConversationId: string,
+    patch: { archived?: boolean; locked?: boolean }
+  ): Promise<ThreadMetadata | null> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (patch.archived !== undefined) {
+      sets.push('archived_at = ?');
+      params.push(patch.archived ? new Date() : null);
+    }
+    if (patch.locked !== undefined) {
+      sets.push('locked = ?');
+      params.push(Boolean(patch.locked));
+    }
+    if (sets.length > 0) {
+      params.push(cassandra.types.Uuid.fromString(threadConversationId));
+      await this.client.execute(
+        `UPDATE thread_metadata SET ${sets.join(', ')} WHERE thread_conversation_id = ?`,
+        params,
+        { prepare: true }
+      );
+    }
     return this.getByThreadId(threadConversationId);
   }
 

@@ -288,6 +288,7 @@ export async function runMigrations(
         created_by             uuid,
         created_at             timestamp,
         archived_at            timestamp,
+        locked                 boolean,
         auto_archive_minutes   int,
         title                  text,
         tags                   list<text>,
@@ -297,6 +298,12 @@ export async function runMigrations(
         PRIMARY KEY ((thread_conversation_id))
       )
     `);
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".thread_metadata ADD locked boolean`);
+    } catch {
+      // Column already exists
+    }
 
     try {
       await client.execute(
