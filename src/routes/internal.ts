@@ -866,6 +866,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
   const botMessageCreateSchema = z.object({
     senderId: z.string().min(1),
     content: z.string().max(4000).optional().default(''),
+    cards: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     botName: z.string().optional(),
@@ -889,10 +891,12 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const { senderId, content, embeds, components, botName, botAvatarUrl, interactionId, ephemeral, targetUserId } = parsed.data;
-    if (!content.trim() && !(embeds && embeds.length > 0) && !(components && components.length > 0)) {
+    const { senderId, content, botName, botAvatarUrl, interactionId, ephemeral, targetUserId } = parsed.data;
+    const cards = parsed.data.cards ?? parsed.data.embeds;
+    const panels = parsed.data.panels ?? parsed.data.components;
+    if (!content.trim() && !(cards && cards.length > 0) && !(panels && panels.length > 0)) {
       return reply.status(400).send({
-        error: { code: 'empty_message', message: 'Message must include content, embeds, or components' },
+        error: { code: 'empty_message', message: 'Message must include content, cards, or panels' },
       });
     }
 
@@ -912,13 +916,13 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const hasRichPayload = Boolean((embeds && embeds.length > 0) || (components && components.length > 0));
+    const hasRichPayload = Boolean((cards && cards.length > 0) || (panels && panels.length > 0));
     const storedBody = hasRichPayload
       ? JSON.stringify({
           type: 'bot_message',
           text: content,
-          embeds: embeds ?? [],
-          components: components ?? [],
+          cards: cards ?? [],
+          panels: panels ?? [],
           isBot: true,
           botName: botName ?? null,
           botAvatarUrl: botAvatarUrl ?? null,
@@ -939,8 +943,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
         content,
         ephemeral: true,
         targetUserId,
-        ...(embeds && embeds.length > 0 ? { embeds } : {}),
-        ...(components && components.length > 0 ? { components } : {}),
+        ...(cards && cards.length > 0 ? { cards } : {}),
+        ...(panels && panels.length > 0 ? { panels } : {}),
         ...(interactionId ? { interactionId } : {}),
         createdAt: new Date().toISOString(),
         editedAt: null,
@@ -975,7 +979,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       body: storedBody,
       kind: 'bot',
       mentions: [],
-      components: components ?? null,
+      components: panels ?? null,
       interactionId: interactionId ?? null,
     });
 
@@ -988,8 +992,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       isBot: true,
       body: message.body,
       content,
-      ...(embeds && embeds.length > 0 ? { embeds } : {}),
-      ...(components && components.length > 0 ? { components } : {}),
+      ...(cards && cards.length > 0 ? { cards } : {}),
+      ...(panels && panels.length > 0 ? { panels } : {}),
       ...(interactionId ? { interactionId } : {}),
       createdAt: message.createdAt.toISOString(),
       editedAt: null,
@@ -1019,7 +1023,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     return reply.status(201).send({ data: formatted });
   });
 
-  // POST /internal/bot/modals — delivers a MODAL_SUBMIT prompt ONLY to targetUserId via ws:user:{id}
+  // POST /internal/bot/modals — delivers a form prompt ONLY to targetUserId via ws:user:{id}
   fastify.post('/internal/bot/modals', async (request, reply) => {
     const schema = z.object({
       targetUserId: z.string().min(1),
@@ -1027,9 +1031,11 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       botId: z.string().min(1),
       botName: z.string().optional(),
       conversationId: z.string().min(1),
-      customId: z.string().min(1),
+      id: z.string().min(1).optional(),
+      customId: z.string().min(1).optional(),
       title: z.string().min(1),
       fields: z.array(z.record(z.string(), z.unknown())).min(1).max(5),
+      form: z.record(z.string(), z.unknown()).optional(),
     });
     const parsed = schema.safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -1038,12 +1044,25 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
+    const formId = parsed.data.id ?? parsed.data.customId ?? `form_${parsed.data.interactionId}`;
+    const payload = {
+      ...parsed.data,
+      id: formId,
+      customId: formId,
+      form: parsed.data.form ?? {
+        type: 'form',
+        id: formId,
+        title: parsed.data.title,
+        fields: parsed.data.fields,
+      },
+    };
+
     await fastify.redis
       .publish(
         `ws:user:${parsed.data.targetUserId}`,
         JSON.stringify({
           type: 'bot.modal.open',
-          payload: parsed.data,
+          payload,
         })
       )
       .catch(() => {});
@@ -1055,6 +1074,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
   const botMessageEditSchema = z.object({
     senderId: z.string().min(1),
     content: z.string().max(4000).optional(),
+    cards: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+    panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
     components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   });
@@ -1089,15 +1110,15 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const content = parsed.data.content ?? '';
-    const embeds = parsed.data.embeds;
-    const components = parsed.data.components;
-    const hasRichPayload = Boolean((embeds && embeds.length > 0) || (components && components.length > 0));
+    const cards = parsed.data.cards ?? parsed.data.embeds;
+    const panels = parsed.data.panels ?? parsed.data.components;
+    const hasRichPayload = Boolean((cards && cards.length > 0) || (panels && panels.length > 0));
     const storedBody = hasRichPayload
       ? JSON.stringify({
           type: 'bot_message',
           text: content,
-          embeds: embeds ?? [],
-          components: components ?? [],
+          cards: cards ?? [],
+          panels: panels ?? [],
           isBot: true,
         })
       : content;
@@ -1107,7 +1128,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       messageId,
       storedBody,
       (existing.editCount ?? 0) + 1,
-      components ?? null
+      panels ?? null
     );
 
     const formatted = {
@@ -1117,8 +1138,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       isBot: true,
       body: updated.body,
       content,
-      ...(embeds && embeds.length > 0 ? { embeds } : {}),
-      ...(components && components.length > 0 ? { components } : {}),
+      ...(cards && cards.length > 0 ? { cards } : {}),
+      ...(panels && panels.length > 0 ? { panels } : {}),
       createdAt: updated.createdAt.toISOString(),
       editedAt: updated.editedAt ? updated.editedAt.toISOString() : new Date().toISOString(),
       editCount: updated.editCount ?? 1,
