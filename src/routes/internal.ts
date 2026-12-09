@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { isValidUuid } from '../lib/conversation-id.js';
+import { getDirectConversationId, isValidUuid } from '../lib/conversation-id.js';
 import { isPeerBlocked, filterGroupRecipients } from '../lib/block-check.js';
 import {
   ChannelChecks,
@@ -873,6 +873,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     botName: z.string().optional(),
     botAvatarUrl: z.string().nullable().optional(),
     interactionId: z.string().optional(),
+    replyToId: z.string().min(1).optional(),
     ephemeral: z.boolean().optional().default(false),
     targetUserId: z.string().optional(),
   });
@@ -891,7 +892,8 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
-    const { senderId, content, botName, botAvatarUrl, interactionId, ephemeral, targetUserId } = parsed.data;
+    const { senderId, content, botName, botAvatarUrl, interactionId, replyToId, ephemeral, targetUserId } =
+      parsed.data;
     const cards = parsed.data.cards ?? parsed.data.embeds;
     const panels = parsed.data.panels ?? parsed.data.components;
     if (!content.trim() && !(cards && cards.length > 0) && !(panels && panels.length > 0)) {
@@ -946,6 +948,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
         ...(cards && cards.length > 0 ? { cards } : {}),
         ...(panels && panels.length > 0 ? { panels } : {}),
         ...(interactionId ? { interactionId } : {}),
+        ...(replyToId ? { replyToId, message_reference: { message_id: replyToId } } : {}),
         createdAt: new Date().toISOString(),
         editedAt: null,
         deleted: false,
@@ -979,11 +982,28 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       body: storedBody,
       kind: 'bot',
       mentions: [],
+      replyToId: replyToId || null,
       components: panels ?? null,
       interactionId: interactionId ?? null,
     });
 
     await recordMessageLiveStats(fastify.redis, conversationId, message.id).catch(() => {});
+
+    let replyToPreview:
+      | { id: string; senderId: string | null; body: string | null; kind: string | null; deleted: boolean }
+      | undefined;
+    if (message.replyToId) {
+      const target = await fastify.repos.messages.getById(conversationId, message.replyToId).catch(() => null);
+      if (target) {
+        replyToPreview = {
+          id: target.id,
+          senderId: target.senderId ?? null,
+          body: target.deleted ? null : (target.body ?? null),
+          kind: target.kind ?? null,
+          deleted: Boolean(target.deleted),
+        };
+      }
+    }
 
     const formatted = {
       id: message.id,
@@ -995,6 +1015,13 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       ...(cards && cards.length > 0 ? { cards } : {}),
       ...(panels && panels.length > 0 ? { panels } : {}),
       ...(interactionId ? { interactionId } : {}),
+      ...(message.replyToId
+        ? {
+            replyToId: message.replyToId,
+            message_reference: { message_id: message.replyToId },
+            ...(replyToPreview ? { replyTo: replyToPreview } : {}),
+          }
+        : {}),
       createdAt: message.createdAt.toISOString(),
       editedAt: null,
       deleted: false,
@@ -1266,6 +1293,199 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(204).send();
     }
   );
+
+  // DELETE /internal/bot/channels/:conversationId/messages/:messageId/reactions/:emoji
+  fastify.delete(
+    '/internal/bot/channels/:conversationId/messages/:messageId/reactions/:emoji',
+    async (request, reply) => {
+      const { conversationId, messageId, emoji } = request.params as {
+        conversationId: string;
+        messageId: string;
+        emoji: string;
+      };
+      if (!isValidUuid(conversationId)) {
+        return reply.status(400).send({
+          error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+        });
+      }
+      const parsed = z.object({ senderId: z.string().min(1) }).safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: { code: 'invalid_payload', message: parsed.error.message },
+        });
+      }
+
+      const conv = await fastify.repos.conversations.getById(conversationId);
+      if (!conv) {
+        return reply.status(404).send({
+          error: { code: 'conversation_not_found', message: 'Conversation not found' },
+        });
+      }
+      if (conv.encryptionLocked) {
+        return reply.status(403).send({
+          error: {
+            code: 'channel_encrypted',
+            message: 'Bots cannot remove reactions in E2E encrypted channels',
+          },
+        });
+      }
+
+      const existing = await fastify.repos.messages.getById(conversationId, messageId);
+      if (!existing || existing.deleted) {
+        return reply.status(404).send({
+          error: { code: 'message_not_found', message: 'Message not found' },
+        });
+      }
+
+      const decodedEmoji = decodeURIComponent(emoji).trim();
+      if (!decodedEmoji) {
+        return reply.status(400).send({
+          error: { code: 'invalid_emoji', message: 'Reaction emoji required' },
+        });
+      }
+
+      await fastify.repos.reactions.remove(conversationId, messageId, decodedEmoji, parsed.data.senderId);
+      await fastify.redis
+        .publish(
+          `ws:conv:${conversationId}`,
+          JSON.stringify({
+            type: 'reaction.removed',
+            payload: {
+              conversationId,
+              messageId,
+              emoji: decodedEmoji,
+              userId: parsed.data.senderId,
+              isBot: true,
+              removedAt: new Date().toISOString(),
+            },
+          })
+        )
+        .catch(() => {});
+
+      return reply.status(204).send();
+    }
+  );
+
+  // POST /internal/bot/users/:userId/messages — Send a DM from a bot to a user (non-E2E)
+  fastify.post('/internal/bot/users/:userId/messages', async (request, reply) => {
+    const { userId } = request.params as { userId: string };
+    if (!isValidUuid(userId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid userId' },
+      });
+    }
+    const parsed = botMessageCreateSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: { code: 'invalid_payload', message: parsed.error.message },
+      });
+    }
+
+    const { senderId, content, botName, botAvatarUrl, interactionId, replyToId } = parsed.data;
+    if (!isValidUuid(senderId)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_uuid', message: 'Invalid bot senderId' },
+      });
+    }
+
+    const cards = parsed.data.cards ?? parsed.data.embeds;
+    const panels = parsed.data.panels ?? parsed.data.components;
+    if (!content.trim() && !(cards && cards.length > 0) && !(panels && panels.length > 0)) {
+      return reply.status(400).send({
+        error: { code: 'empty_message', message: 'Message must include content, cards, or panels' },
+      });
+    }
+
+    const directConvId = getDirectConversationId(senderId, userId);
+    let conv = await fastify.repos.conversations.getById(directConvId);
+    if (!conv) {
+      conv = await fastify.repos.conversations.createDirect(userId, senderId, userId, 'active');
+    }
+
+    if (conv.encryptionLocked) {
+      return reply.status(403).send({
+        error: {
+          code: 'channel_encrypted',
+          message: 'Bots cannot send messages to E2E encrypted DMs',
+        },
+      });
+    }
+
+    const hasRichPayload = Boolean((cards && cards.length > 0) || (panels && panels.length > 0));
+    const storedBody = hasRichPayload
+      ? JSON.stringify({
+          type: 'bot_message',
+          text: content,
+          cards: cards ?? [],
+          panels: panels ?? [],
+          isBot: true,
+          botName: botName ?? null,
+          botAvatarUrl: botAvatarUrl ?? null,
+          interactionId: interactionId ?? null,
+        })
+      : content;
+
+    const message = await fastify.repos.messages.insert({
+      conversationId: conv.id,
+      senderId,
+      body: storedBody,
+      kind: 'bot',
+      mentions: [],
+      replyToId: replyToId || null,
+      components: panels ?? null,
+      interactionId: interactionId ?? null,
+    });
+
+    await fastify.repos.userConversations
+      .upsert({
+        userId,
+        conversationId: conv.id,
+        lastMessageId: message.id,
+        lastMessageAt: message.createdAt,
+        lastMessageBody: content || 'Bot message',
+        otherUserId: senderId,
+        unreadDelta: 1,
+        isPending: false,
+      })
+      .catch(() => {});
+
+    await recordMessageLiveStats(fastify.redis, conv.id, message.id).catch(() => {});
+
+    const formatted = {
+      id: message.id,
+      conversationId: message.conversationId,
+      senderId: message.senderId,
+      isBot: true,
+      body: message.body,
+      content,
+      ...(cards && cards.length > 0 ? { cards } : {}),
+      ...(panels && panels.length > 0 ? { panels } : {}),
+      ...(interactionId ? { interactionId } : {}),
+      ...(message.replyToId
+        ? { replyToId: message.replyToId, message_reference: { message_id: message.replyToId } }
+        : {}),
+      createdAt: message.createdAt.toISOString(),
+      editedAt: null,
+      deleted: false,
+      reactions: [],
+      kind: 'bot',
+      pinnedAt: null,
+      pinnedBy: null,
+      mentions: [],
+    };
+
+    const eventPayload = JSON.stringify({
+      type: 'message.new',
+      payload: {
+        message: formatted,
+        senderId,
+      },
+    });
+    await fastify.redis.publish(`ws:conv:${conv.id}`, eventPayload).catch(() => {});
+    await fastify.redis.publish(`ws:user:${userId}`, eventPayload).catch(() => {});
+
+    return reply.status(201).send({ data: formatted, conversationId: conv.id });
+  });
 
   // POST /internal/bot/channels/:conversationId/messages/:messageId/threads
   fastify.post(
