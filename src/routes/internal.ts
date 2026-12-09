@@ -1194,4 +1194,159 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
 
     return reply.status(204).send();
   });
+
+  // PUT /internal/bot/channels/:conversationId/messages/:messageId/reactions/:emoji
+  fastify.put(
+    '/internal/bot/channels/:conversationId/messages/:messageId/reactions/:emoji',
+    async (request, reply) => {
+      const { conversationId, messageId, emoji } = request.params as {
+        conversationId: string;
+        messageId: string;
+        emoji: string;
+      };
+      if (!isValidUuid(conversationId)) {
+        return reply.status(400).send({
+          error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+        });
+      }
+      const parsed = z.object({ senderId: z.string().min(1) }).safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: { code: 'invalid_payload', message: parsed.error.message },
+        });
+      }
+
+      const conv = await fastify.repos.conversations.getById(conversationId);
+      if (!conv) {
+        return reply.status(404).send({
+          error: { code: 'conversation_not_found', message: 'Conversation not found' },
+        });
+      }
+      if (conv.encryptionLocked) {
+        return reply.status(403).send({
+          error: {
+            code: 'channel_encrypted',
+            message: 'Bots cannot react in E2E encrypted channels',
+          },
+        });
+      }
+
+      const existing = await fastify.repos.messages.getById(conversationId, messageId);
+      if (!existing || existing.deleted) {
+        return reply.status(404).send({
+          error: { code: 'message_not_found', message: 'Message not found' },
+        });
+      }
+
+      const decodedEmoji = decodeURIComponent(emoji).trim();
+      if (!decodedEmoji) {
+        return reply.status(400).send({
+          error: { code: 'invalid_emoji', message: 'Reaction emoji required' },
+        });
+      }
+
+      await fastify.repos.reactions.add(conversationId, messageId, decodedEmoji, parsed.data.senderId);
+      await fastify.redis
+        .publish(
+          `ws:conv:${conversationId}`,
+          JSON.stringify({
+            type: 'reaction.added',
+            payload: {
+              conversationId,
+              messageId,
+              emoji: decodedEmoji,
+              userId: parsed.data.senderId,
+              isBot: true,
+              createdAt: new Date().toISOString(),
+            },
+          })
+        )
+        .catch(() => {});
+
+      return reply.status(204).send();
+    }
+  );
+
+  // POST /internal/bot/channels/:conversationId/messages/:messageId/threads
+  fastify.post(
+    '/internal/bot/channels/:conversationId/messages/:messageId/threads',
+    async (request, reply) => {
+      const { conversationId, messageId } = request.params as {
+        conversationId: string;
+        messageId: string;
+      };
+      if (!isValidUuid(conversationId)) {
+        return reply.status(400).send({
+          error: { code: 'invalid_uuid', message: 'Invalid conversationId' },
+        });
+      }
+      const parsed = z
+        .object({
+          senderId: z.string().min(1),
+          name: z.string().trim().min(1).max(100),
+          autoArchive: z.number().int().min(60).max(10080).optional().default(1440),
+        })
+        .safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: { code: 'invalid_payload', message: parsed.error.message },
+        });
+      }
+
+      const conv = await fastify.repos.conversations.getById(conversationId);
+      if (!conv || !conv.spaceId || !conv.channelId) {
+        return reply.status(404).send({
+          error: { code: 'conversation_not_found', message: 'Space channel conversation not found' },
+        });
+      }
+      if (conv.encryptionLocked) {
+        return reply.status(403).send({
+          error: {
+            code: 'channel_encrypted',
+            message: 'Bots cannot create threads in E2E encrypted channels',
+          },
+        });
+      }
+
+      const parentMsg = await fastify.repos.messages.getById(conversationId, messageId);
+      if (!parentMsg || parentMsg.deleted) {
+        return reply.status(404).send({
+          error: { code: 'message_not_found', message: 'Parent message not found' },
+        });
+      }
+
+      const existing = await fastify.repos.threads.getByParentMessage(conversationId, messageId);
+      if (existing) {
+        return reply.status(200).send({ thread: existing });
+      }
+
+      const threadConv = await fastify.repos.conversations.createThreadConversation({
+        spaceId: conv.spaceId,
+        channelId: conv.channelId,
+        createdBy: parsed.data.senderId,
+        name: parsed.data.name,
+      });
+
+      const meta = await fastify.repos.threads.create({
+        threadConversationId: threadConv.id,
+        parentConversationId: conversationId,
+        parentMessageId: messageId,
+        createdBy: parsed.data.senderId,
+        autoArchiveMinutes: parsed.data.autoArchive,
+        title: parsed.data.name,
+      });
+
+      await fastify.redis
+        .publish(
+          `ws:conv:${conversationId}`,
+          JSON.stringify({
+            type: 'thread.created',
+            payload: { conversationId, thread: meta },
+          })
+        )
+        .catch(() => {});
+
+      return reply.status(201).send({ thread: meta });
+    }
+  );
 };
