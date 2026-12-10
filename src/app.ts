@@ -18,6 +18,7 @@ import { messagesRoutes } from './routes/messages.js';
 import { threadsRoutes } from './routes/threads.js';
 import { searchRoutes } from './routes/search.js';
 import { internalRoutes } from './routes/internal.js';
+import { presenceRoutes } from './routes/presence.js';
 import { searchPlugin, type SearchPluginOptions } from './plugins/search.js';
 import { startRequestExpiryJob } from './jobs/request-expiry.js';
 import { startThreadAutoArchiveJob } from './jobs/thread-auto-archive.js';
@@ -170,6 +171,7 @@ export async function buildApp(
   await app.register(threadsRoutes);
   await app.register(searchRoutes);
   await app.register(internalRoutes);
+  await app.register(presenceRoutes);
 
   // Start Redis stream event consumer for nebron.events
   if (isRealRedis && cfg.REDIS_URL) {

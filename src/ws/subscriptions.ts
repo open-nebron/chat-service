@@ -7,6 +7,7 @@ export interface ExtendedWebSocket extends WebSocket {
   id: string;
   userId: string;
   sessionId: string;
+  deviceId?: string;
   email?: string;
   blockedPeers: Map<string, { blocked: boolean }>;
   rateLimiter: SocketRateLimiter;

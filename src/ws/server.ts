@@ -3,7 +3,7 @@ import fp from 'fastify-plugin';
 import type { FastifyPluginAsync } from 'fastify';
 import type { WebSocket } from 'ws';
 import { SocketRateLimiter } from './rate-limit.js';
-import { PresenceManager } from './presence.js';
+import { isValidDevicePresenceState, PresenceManager } from './presence.js';
 import { SubscriptionManager, type ExtendedWebSocket } from './subscriptions.js';
 import { checkBlockStatus } from '../lib/block-check.js';
 import { checkUserBanned } from '../lib/ban-check.js';
@@ -123,6 +123,8 @@ const plugin: FastifyPluginAsync = async (fastify) => {
     }
 
     subscriptionManager.registerUserSocket(socket);
+    const queryDevice = typeof query.deviceId === 'string' ? query.deviceId.trim() : '';
+    socket.deviceId = queryDevice || socket.id;
 
     let convIds: string[] = [];
     let presenceConvIds: string[] = [];
@@ -382,6 +384,51 @@ const plugin: FastifyPluginAsync = async (fastify) => {
             break;
           }
 
+          case 'presence.update': {
+            const rawState = parsed?.state ?? parsed?.payload?.state;
+            const rawDevice = parsed?.deviceId ?? parsed?.payload?.deviceId;
+            const deviceId =
+              typeof rawDevice === 'string' && rawDevice.trim()
+                ? rawDevice.trim()
+                : socket.deviceId || socket.id;
+            socket.deviceId = deviceId;
+
+            if (isValidDevicePresenceState(rawState)) {
+              const resolved = await presenceManager.setDeviceState(userId, deviceId, rawState);
+              await presenceManager.publishPresenceUpdate(
+                presenceConvIds,
+                userId,
+                resolved.publicState !== 'offline',
+                undefined,
+                resolved.publicState
+              );
+              if (parsed?.id !== undefined && socket.readyState === 1) {
+                socket.send(
+                  JSON.stringify({
+                    type: 'ack',
+                    ackId: parsed.id,
+                    payload: { state: resolved.state, publicState: resolved.publicState },
+                  })
+                );
+              }
+            }
+            break;
+          }
+
+          case 'presence.heartbeat': {
+            await presenceManager.refreshPresence(userId);
+            if (parsed?.id !== undefined && socket.readyState === 1) {
+              socket.send(
+                JSON.stringify({
+                  type: 'ack',
+                  ackId: parsed.id,
+                  payload: { ok: true },
+                })
+              );
+            }
+            break;
+          }
+
           default:
             break;
         }
@@ -425,13 +472,22 @@ const plugin: FastifyPluginAsync = async (fastify) => {
       }
 
       try {
-        const remaining = await presenceManager.onDisconnect(userId);
+        const remaining = await presenceManager.onDisconnect(userId, socket.deviceId);
         if (remaining <= 0) {
           await presenceManager.publishPresenceUpdate(
             presenceConvIds,
             userId,
             false,
             new Date().toISOString()
+          );
+        } else {
+          const resolved = await presenceManager.resolveState(userId);
+          await presenceManager.publishPresenceUpdate(
+            presenceConvIds,
+            userId,
+            resolved.publicState !== 'offline',
+            undefined,
+            resolved.publicState
           );
         }
       } catch (err: any) {
@@ -494,14 +550,14 @@ const plugin: FastifyPluginAsync = async (fastify) => {
 
     // Presence on connect
     try {
-      const socketCount = await presenceManager.onConnect(userId);
+      const socketCount = await presenceManager.onConnect(userId, socket.deviceId);
       if (socketCount === 1) {
         await presenceManager.publishPresenceUpdate(presenceConvIds, userId, true);
       }
-      // Refresh presence every 5 minutes
+      // Refresh presence every 2 minutes (keeps 5m presence:state TTL alive)
       socket.presenceTimer = setInterval(() => {
         presenceManager.refreshPresence(userId).catch(() => {});
-      }, 300000);
+      }, 120000);
     } catch (err: any) {
       fastify.log.warn({ err: err.message }, 'Failed updating presence on connect');
     }
