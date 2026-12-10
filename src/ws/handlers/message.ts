@@ -951,6 +951,77 @@ export async function handleMessageSend(
     });
   }
 
+  // Focus (DND) Auto-Reply for Direct Messages
+  if (
+    conv.kind === 'direct' &&
+    permittedRecipients.length === 1 &&
+    fastify.config?.CORE_URL &&
+    fastify.config?.INTERNAL_TOKEN
+  ) {
+    const peerId = permittedRecipients[0];
+    if (peerId && peerId !== socket.userId) {
+      try {
+        const peerState = await fastify.redis.get(`presence:state:${peerId}`);
+        if (peerState === 'focus') {
+          const coreRes = await fetch(
+            `${fastify.config.CORE_URL.replace(/\/+$/, '')}/users/${encodeURIComponent(peerId)}`,
+            {
+              method: 'GET',
+              headers: { 'x-internal-token': fastify.config.INTERNAL_TOKEN },
+              signal: AbortSignal.timeout(1500),
+            }
+          );
+          if (coreRes.ok) {
+            const peerDoc = (await coreRes.json()) as {
+              focus_auto_reply?: string | null;
+              focus_auto_reply_enabled?: boolean;
+            };
+            if (peerDoc.focus_auto_reply_enabled) {
+              const rateKey = `presence:autoreply:${conversationId}:${peerId}`;
+              const allowed = await fastify.redis.set(rateKey, '1', 'EX', 300, 'NX');
+              if (allowed === 'OK') {
+                const autoText =
+                  (typeof peerDoc.focus_auto_reply === 'string' && peerDoc.focus_auto_reply.trim()) ||
+                  'User is currently in Focus mode. They will reply later.';
+                const autoRecord = await fastify.repos.messages.insert({
+                  conversationId,
+                  senderId: peerId,
+                  body: autoText,
+                  encrypted: false,
+                  encryptionStatus: 'plaintext',
+                  replyToId: messageRecord.id,
+                });
+                const autoFormatted = {
+                  id: autoRecord.id,
+                  conversationId: autoRecord.conversationId,
+                  senderId: autoRecord.senderId,
+                  body: autoRecord.body,
+                  encrypted: false,
+                  encryptionStatus: 'plaintext',
+                  createdAt: autoRecord.createdAt.toISOString(),
+                  editedAt: null,
+                  deleted: false,
+                  replyToId: messageRecord.id,
+                  reactions: [],
+                  mentions: [],
+                };
+                await fastify.redis.publish(
+                  `ws:conv:${conversationId}`,
+                  JSON.stringify({
+                    type: 'message.new',
+                    payload: { message: autoFormatted, senderId: peerId },
+                  })
+                );
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal auto-reply lookup failure
+      }
+    }
+  }
+
   // Ack sender with delivered: true
   socket.send(
     JSON.stringify({
