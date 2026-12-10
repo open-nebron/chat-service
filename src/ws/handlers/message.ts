@@ -933,7 +933,7 @@ export async function handleMessageSend(
     log: fastify.log,
   });
 
-  if (!isSpaceConversationKind(conv.kind) && permittedRecipients.length > 0) {
+  if (isSpaceConversationKind(conv.kind) || permittedRecipients.length > 0) {
     await emitMessageCreatedEvent({
       redis: fastify.redis,
       eventsStream: fastify.config.EVENTS_STREAM,
@@ -944,6 +944,8 @@ export async function handleMessageSend(
       recipientIds: permittedRecipients,
       encrypted: e2eDecision.encryptionStatus === 'encrypted',
       bodyPreview: e2eDecision.encryptionStatus === 'encrypted' ? null : sanitized.slice(0, 120),
+      spaceId: isSpaceConversationKind(conv.kind) ? conv.spaceId ?? null : null,
+      channelId: isSpaceConversationKind(conv.kind) ? conv.channelId ?? null : null,
       createdAt: messageRecord.createdAt,
       log: fastify.log,
     });
