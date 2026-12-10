@@ -959,7 +959,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         log: request.log,
       });
 
-      if (!isSpaceConversationKind(conv.kind) && permittedRecipients.length > 0) {
+      if (isSpaceConversationKind(conv.kind) || permittedRecipients.length > 0) {
         await emitMessageCreatedEvent({
           redis: fastify.redis,
           eventsStream: fastify.config.EVENTS_STREAM,
@@ -970,6 +970,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           recipientIds: permittedRecipients,
           encrypted: isEncrypted,
           bodyPreview: isEncrypted ? null : sanitized.slice(0, 120),
+          spaceId: isSpaceConversationKind(conv.kind) ? conv.spaceId ?? null : null,
+          channelId: isSpaceConversationKind(conv.kind) ? conv.channelId ?? null : null,
           createdAt: message.createdAt,
           log: request.log,
         });

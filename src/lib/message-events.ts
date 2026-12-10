@@ -23,7 +23,7 @@ export interface EmitMessageCreatedParams {
  */
 export async function emitMessageCreatedEvent(params: EmitMessageCreatedParams): Promise<void> {
   const recipients = Array.from(new Set(params.recipientIds.filter((id) => id && id !== params.senderId)));
-  if (recipients.length === 0) return;
+  if (recipients.length === 0 && !params.spaceId) return;
 
   try {
     await params.redis.xadd(
