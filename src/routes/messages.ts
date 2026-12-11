@@ -1878,9 +1878,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           request.log.warn({ err: (err as Error).message }, 'Failed to delete R2 object for deleted message');
         }
         if (msg.fileSize && msg.fileSize > 0) {
-          const userEmail = request.user?.email || `${msg.senderId || currentUserId}@nebron.local`;
+          const zenuxsUserId = request.user?.zenuxsUserId ?? null;
           try {
-            await fastify.zenuxsQuota?.refundQuota(userEmail, msg.fileSize);
+            await fastify.zenuxsQuota?.refundQuota(zenuxsUserId, msg.fileSize);
           } catch (err) {
             request.log.warn({ err: (err as Error).message }, 'Failed to refund quota for deleted message');
           }

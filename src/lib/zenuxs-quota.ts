@@ -9,9 +9,11 @@ export interface QuotaReservationResult {
 }
 
 export interface QuotaSubscriptionResult {
+  storageSynced: boolean;
   usedBytes: number;
   limitBytes: number;
   nebronChatBytes?: number;
+  driveFilesBytes?: number;
   planName?: string;
 }
 
@@ -19,11 +21,11 @@ export function signZenuxsHmac(
   secret: string,
   serviceId: string,
   timestamp: string,
-  userEmail: string,
+  subject: string,
   body: string
 ): string {
   const bodyHash = crypto.createHash('sha256').update(body).digest('hex');
-  const canonical = `${serviceId}\n${timestamp}\n${userEmail}\n${bodyHash}`;
+  const canonical = `${serviceId}\n${timestamp}\n${subject}\n${bodyHash}`;
   return crypto.createHmac('sha256', secret).update(canonical).digest('hex');
 }
 
@@ -37,41 +39,48 @@ export class ZenuxsQuotaClient {
     return Boolean(this.cfg.ZENUXS_ACCOUNT_URL && this.cfg.ZENUXS_ACCOUNT_URL.trim().length > 0);
   }
 
-  private buildHeaders(userEmail: string, bodyStr: string): Record<string, string> {
+  private buildHeaders(subject: string, bodyStr: string): Record<string, string> {
     const serviceId = 'nebron';
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signature = signZenuxsHmac(
       this.cfg.ZENUXS_HMAC_SECRET,
       serviceId,
       timestamp,
-      userEmail,
+      subject,
       bodyStr
     );
     return {
       'Content-Type': 'application/json',
       'X-Zenuxs-Service': serviceId,
       'X-Zenuxs-Timestamp': timestamp,
-      'X-Zenuxs-User': userEmail,
+      'X-Zenuxs-User': subject,
       'X-Zenuxs-Signature': signature,
     };
   }
 
-  async reserveQuota(userEmail: string, bytes: number): Promise<QuotaReservationResult> {
+  async reserveQuota(zenuxsUserId: string | null | undefined, bytes: number): Promise<QuotaReservationResult> {
     if (!this.isConfigured()) {
       return { ok: true, usedBytes: 0, limitBytes: 5 * 1024 * 1024 * 1024 };
+    }
+    if (!zenuxsUserId) {
+      throw new AppError(
+        'storage_not_initialized',
+        'Storage not initialized. Please log out and log in again.',
+        400
+      );
     }
 
     const baseUrl = this.cfg.ZENUXS_ACCOUNT_URL.replace(/\/+$/, '');
     const path = '/internal/quota/reserve';
     const bodyStr = JSON.stringify({
-      email: userEmail,
+      userId: zenuxsUserId,
       bytes,
       appId: 'nebron',
     });
 
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       method: 'POST',
-      headers: this.buildHeaders(userEmail, bodyStr),
+      headers: this.buildHeaders(zenuxsUserId, bodyStr),
       body: bodyStr,
     });
 
@@ -91,22 +100,22 @@ export class ZenuxsQuotaClient {
     return { ...data, ok: true };
   }
 
-  async refundQuota(userEmail: string, bytes: number): Promise<void> {
-    if (!this.isConfigured() || bytes <= 0) {
+  async refundQuota(zenuxsUserId: string | null | undefined, bytes: number): Promise<void> {
+    if (!this.isConfigured() || !zenuxsUserId || bytes <= 0) {
       return;
     }
 
     const baseUrl = this.cfg.ZENUXS_ACCOUNT_URL.replace(/\/+$/, '');
     const path = '/internal/quota/refund';
     const bodyStr = JSON.stringify({
-      email: userEmail,
+      userId: zenuxsUserId,
       bytes,
-      source: 'nebron-chat',
+      appId: 'nebron',
     });
 
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       method: 'POST',
-      headers: this.buildHeaders(userEmail, bodyStr),
+      headers: this.buildHeaders(zenuxsUserId, bodyStr),
       body: bodyStr,
     });
 
@@ -120,22 +129,35 @@ export class ZenuxsQuotaClient {
     }
   }
 
-  async getSubscription(userEmail: string): Promise<QuotaSubscriptionResult> {
+  async getSubscription(zenuxsUserId: string | null | undefined): Promise<QuotaSubscriptionResult> {
     if (!this.isConfigured()) {
       return {
+        storageSynced: true,
         usedBytes: 0,
         limitBytes: 5 * 1024 * 1024 * 1024,
         nebronChatBytes: 0,
+        driveFilesBytes: 0,
         planName: 'Free',
       };
     }
 
+    if (!zenuxsUserId) {
+      return {
+        storageSynced: false,
+        usedBytes: 0,
+        limitBytes: 5 * 1024 * 1024 * 1024,
+        nebronChatBytes: 0,
+        driveFilesBytes: 0,
+        planName: 'Syncing',
+      };
+    }
+
     const baseUrl = this.cfg.ZENUXS_ACCOUNT_URL.replace(/\/+$/, '');
-    const path = `/zenuxs-storage/subscription?email=${encodeURIComponent(userEmail)}`;
+    const path = `/zenuxs-storage/subscription?userId=${encodeURIComponent(zenuxsUserId)}`;
 
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       method: 'GET',
-      headers: this.buildHeaders(userEmail, JSON.stringify({})),
+      headers: this.buildHeaders(zenuxsUserId, JSON.stringify({})),
     });
 
     if (!res.ok) {
@@ -152,11 +174,12 @@ export class ZenuxsQuotaClient {
       totalUsedBytes?: number;
       limitBytes?: number;
       subscription?: { storageLimitBytes?: number; planName?: string };
-      breakdown?: { nebronChatUsedBytes?: number };
+      breakdown?: { driveFilesUsedBytes?: number; nebronChatUsedBytes?: number };
       nebronChatBytes?: number;
       planName?: string;
     };
     return {
+      storageSynced: true,
       usedBytes: Number(data.totalUsedBytes ?? data.usedBytes ?? 0),
       limitBytes: Number(
         data.subscription?.storageLimitBytes ?? data.limitBytes ?? 5 * 1024 * 1024 * 1024
@@ -164,6 +187,7 @@ export class ZenuxsQuotaClient {
       nebronChatBytes: Number(
         data.breakdown?.nebronChatUsedBytes ?? data.nebronChatBytes ?? 0
       ),
+      driveFilesBytes: Number(data.breakdown?.driveFilesUsedBytes ?? 0),
       planName: data.subscription?.planName ?? data.planName ?? 'Standard',
     };
   }

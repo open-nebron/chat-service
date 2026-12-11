@@ -80,10 +80,10 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
       }
 
       const userId = request.user!.userId;
-      const userEmail = request.user?.email || `${userId}@nebron.local`;
+      const zenuxsUserId = request.user?.zenuxsUserId ?? null;
       const { fileSize, mimeType, isEncrypted } = parsed.data;
 
-      await quotaClient.reserveQuota(userEmail, fileSize);
+      await quotaClient.reserveQuota(zenuxsUserId, fileSize);
 
       const fileKey = r2.generateKey(userId, mimeType, isEncrypted);
       const uploadUrl = await r2.createPresignedPutUrl(fileKey, mimeType, fileSize);
@@ -234,7 +234,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
       }
 
       const userId = request.user!.userId;
-      const userEmail = request.user?.email || `${userId}@nebron.local`;
+      const zenuxsUserId = request.user?.zenuxsUserId ?? null;
       const { fileKey, fileSize } = parsed.data;
 
       if (!fileKey.startsWith(`chat-media/${userId}/`)) {
@@ -243,7 +243,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
 
       await r2.deleteObject(fileKey);
       if (fileSize > 0) {
-        await quotaClient.refundQuota(userEmail, fileSize);
+        await quotaClient.refundQuota(zenuxsUserId, fileSize);
       }
 
       return reply.status(200).send({ ok: true });
@@ -270,9 +270,8 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
     '/media/quota',
     { preHandler: [fastify.authenticate] },
     async (request, reply) => {
-      const userId = request.user!.userId;
-      const userEmail = request.user?.email || `${userId}@nebron.local`;
-      const quota = await quotaClient.getSubscription(userEmail);
+      const zenuxsUserId = request.user?.zenuxsUserId ?? null;
+      const quota = await quotaClient.getSubscription(zenuxsUserId);
       return reply.status(200).send(quota);
     }
   );

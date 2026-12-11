@@ -23,9 +23,10 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
   const hmacSecret = 'test-zenuxs-hmac-secret';
 
   const r2Objects = new Map<string, { size: number; mimeType: string }>();
-  const reservedLog: Array<{ email: string; bytes: number }> = [];
-  const refundedLog: Array<{ email: string; bytes: number }> = [];
+  const reservedLog: Array<{ userId: string; bytes: number }> = [];
+  const refundedLog: Array<{ userId: string; bytes: number }> = [];
   let forceQuotaExceeded = false;
+  const zenuxsUserIdA = '68f1c2a4b5d6e7f8091a2b3c';
 
   const mockR2: MediaR2Adapter = {
     generateKey: (userId, mimeType, isEncrypted) =>
@@ -71,7 +72,7 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
             return;
           }
           const parsed = JSON.parse(body);
-          reservedLog.push({ email: parsed.email, bytes: parsed.bytes });
+          reservedLog.push({ userId: parsed.userId, bytes: parsed.bytes });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, usedBytes: parsed.bytes, limitBytes: 5_000_000_000 }));
           return;
@@ -79,7 +80,7 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
 
         if (req.url === '/internal/quota/refund' && req.method === 'POST') {
           const parsed = JSON.parse(body);
-          refundedLog.push({ email: parsed.email, bytes: parsed.bytes });
+          refundedLog.push({ userId: parsed.userId, bytes: parsed.bytes });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -89,10 +90,13 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              usedBytes: 150 * 1024 * 1024,
-              limitBytes: 5 * 1024 * 1024 * 1024,
-              nebronChatBytes: 50 * 1024 * 1024,
-              planName: 'Pro',
+              subscription: { storageLimitBytes: 5 * 1024 * 1024 * 1024, planName: 'Pro' },
+              breakdown: {
+                driveFilesUsedBytes: 100 * 1024 * 1024,
+                nebronChatUsedBytes: 50 * 1024 * 1024,
+              },
+              totalUsedBytes: 150 * 1024 * 1024,
+              remainingBytes: 5 * 1024 * 1024 * 1024 - 150 * 1024 * 1024,
             })
           );
           return;
@@ -129,8 +133,8 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
     await new Promise<void>((resolve) => mockZenuxsServer.close(() => resolve()));
   });
 
-  it('reserves quota with HMAC, confirms R2 upload to ScyllaDB, and refunds on message delete', async () => {
-    const tokenA = await createTestToken(userA, { email: 'alice@example.com' });
+  it('reserves quota with HMAC using zenuxsUserId, confirms R2 upload to ScyllaDB, and refunds on message delete', async () => {
+    const tokenA = await createTestToken(userA, { email: 'alice@example.com', zenuxsUserId: zenuxsUserIdA });
     const conv = await app.repos.conversations.createDirect(userA, userB, userA);
 
     // 1. Reserve
@@ -143,7 +147,7 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
     expect(reserveRes.statusCode).toBe(200);
     const { uploadUrl, fileKey } = reserveRes.json();
     expect(uploadUrl).toContain(fileKey);
-    expect(reservedLog).toContainEqual({ email: 'alice@example.com', bytes: 10240 });
+    expect(reservedLog).toContainEqual({ userId: zenuxsUserIdA, bytes: 10240 });
 
     // 2. Confirm before object exists in R2 -> 404
     const missingRes = await app.inject({
@@ -196,11 +200,20 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
     });
     expect(delRes.statusCode).toBe(204);
     expect(r2Objects.has(fileKey)).toBe(false);
-    expect(refundedLog).toContainEqual({ email: 'alice@example.com', bytes: 10240 });
+    expect(refundedLog).toContainEqual({ userId: zenuxsUserIdA, bytes: 10240 });
   });
 
-  it('returns 413 when Zenuxs quota is exceeded, supports /media/refund, and proxies /media/quota', async () => {
-    const tokenA = await createTestToken(userA, { email: 'alice@example.com' });
+  it('returns 400 if zenuxsUserId is null, 413 when quota exceeded, supports /media/refund, and proxies /media/quota', async () => {
+    const legacyToken = await createTestToken(userA, { email: 'alice@example.com', zenuxsUserId: null });
+    const legacyRes = await app.inject({
+      method: 'POST',
+      url: '/media/reserve',
+      headers: { Authorization: `Bearer ${legacyToken}` },
+      payload: { fileSize: 1024, mimeType: 'image/png', isEncrypted: false },
+    });
+    expect(legacyRes.statusCode).toBe(400);
+
+    const tokenA = await createTestToken(userA, { email: 'alice@example.com', zenuxsUserId: zenuxsUserIdA });
 
     forceQuotaExceeded = true;
     const res413 = await app.inject({
@@ -222,7 +235,7 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
     });
     expect(refundRes.statusCode).toBe(200);
     expect(r2Objects.has(fakeKey)).toBe(false);
-    expect(refundedLog).toContainEqual({ email: 'alice@example.com', bytes: 4096 });
+    expect(refundedLog).toContainEqual({ userId: zenuxsUserIdA, bytes: 4096 });
 
     const quotaRes = await app.inject({
       method: 'GET',

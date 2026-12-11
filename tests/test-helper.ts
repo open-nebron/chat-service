@@ -34,6 +34,8 @@ export async function createTestToken(
     email?: string;
     sessionId?: string;
     sid?: string;
+    email?: string;
+    zenuxsUserId?: string | null;
     issuer?: string;
     audience?: string | string[];
     expiresIn?: string;
@@ -47,6 +49,7 @@ export async function createTestToken(
     sessionId: sessionVal,
     sid: sessionVal,
     email: options?.email || `${userId}@nebron.com`,
+    zenuxsUserId: options?.zenuxsUserId ?? null,
   })
     .setProtectedHeader({ alg: 'RS256', kid: 'test-key-id' })
     .setIssuer(options?.issuer || 'nebron-auth')

@@ -12,6 +12,7 @@ export interface DecodedToken {
   sub: string;
   sid?: string;
   email?: string;
+  zenuxsUserId?: string | null;
   aud?: string | string[];
   exp?: number;
   [key: string]: unknown;
@@ -21,6 +22,7 @@ export interface UserContext {
   userId: string;
   sessionId?: string;
   email?: string;
+  zenuxsUserId?: string | null;
 }
 
 export interface JwtPluginOptions {
@@ -99,6 +101,7 @@ const plugin: FastifyPluginAsync<JwtPluginOptions> = async (
       sub: payload.sub,
       sid: (payload.sid as string) || (payload.sessionId as string),
       email: payload.email as string | undefined,
+      zenuxsUserId: (payload.zenuxsUserId as string | null | undefined) ?? null,
       aud: payload.aud,
       exp: payload.exp,
     };
@@ -134,6 +137,7 @@ const plugin: FastifyPluginAsync<JwtPluginOptions> = async (
         userId: decoded.sub,
         sessionId: decoded.sid,
         email: decoded.email,
+        zenuxsUserId: decoded.zenuxsUserId ?? null,
       };
     } catch (err: any) {
       return reply.status(401).send({
@@ -200,6 +204,7 @@ export async function verifyAccessTokenForTest(
     sub: payload.sub,
     sid: (payload.sid as string) || (payload.sessionId as string),
     email: payload.email as string | undefined,
+    zenuxsUserId: (payload.zenuxsUserId as string | null | undefined) ?? null,
     aud: payload.aud,
     exp: payload.exp,
   };
