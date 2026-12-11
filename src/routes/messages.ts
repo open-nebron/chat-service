@@ -378,6 +378,10 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             ...(m.kind === 'bot' ? { isBot: true } : {}),
             ...(m.components && m.components.length > 0 ? { components: m.components } : {}),
             ...(m.interactionId ? { interactionId: m.interactionId } : {}),
+            ...(m.fileKey ? { fileKey: m.fileKey } : {}),
+            ...(m.fileSize !== null && m.fileSize !== undefined ? { fileSize: m.fileSize } : {}),
+            ...(m.mimeType ? { mimeType: m.mimeType } : {}),
+            ...(m.isEncrypted !== undefined ? { isEncrypted: m.isEncrypted } : {}),
             ...(resolvedEmojis.length > 0 ? { resolvedEmojis } : {}),
             ...(threadSummary ? { threadSummary } : {}),
           };
