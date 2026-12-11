@@ -12,6 +12,8 @@ import type { Config } from '../config.js';
 
 let cachedClientKey = '';
 let cachedS3Client: S3Client | null = null;
+let cachedPresignClientKey = '';
+let cachedPresignS3Client: S3Client | null = null;
 
 export function getR2Client(cfg: Config): S3Client {
   const key = `${cfg.R2_ENDPOINT}|${cfg.R2_ACCESS_KEY_ID}|${cfg.NODE_ENV}`;
@@ -33,6 +35,27 @@ export function getR2Client(cfg: Config): S3Client {
   return cachedS3Client;
 }
 
+export function getR2PresignClient(cfg: Config): S3Client {
+  const presignEndpoint = cfg.R2_CLIENT_ENDPOINT || cfg.R2_ENDPOINT;
+  const key = `${presignEndpoint}|${cfg.R2_ACCESS_KEY_ID}|${cfg.NODE_ENV}`;
+  if (cachedPresignS3Client && cachedPresignClientKey === key) {
+    return cachedPresignS3Client;
+  }
+
+  cachedPresignClientKey = key;
+  cachedPresignS3Client = new S3Client({
+    region: 'auto',
+    endpoint: presignEndpoint,
+    credentials: {
+      accessKeyId: cfg.R2_ACCESS_KEY_ID,
+      secretAccessKey: cfg.R2_SECRET_ACCESS_KEY,
+    },
+    forcePathStyle: cfg.NODE_ENV !== 'production',
+  });
+
+  return cachedPresignS3Client;
+}
+
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
@@ -52,13 +75,6 @@ export function generateChatMediaKey(userId: string, mimeType: string, isEncrypt
   return `chat-media/${userId}/${crypto.randomUUID()}.${ext}`;
 }
 
-function rewriteClientEndpoint(cfg: Config, rawUrl: string): string {
-  if (cfg.R2_CLIENT_ENDPOINT && cfg.R2_CLIENT_ENDPOINT !== cfg.R2_ENDPOINT) {
-    return rawUrl.replace(cfg.R2_ENDPOINT, cfg.R2_CLIENT_ENDPOINT);
-  }
-  return rawUrl;
-}
-
 export async function createPresignedPutUrl(
   cfg: Config,
   fileKey: string,
@@ -66,14 +82,13 @@ export async function createPresignedPutUrl(
   _fileSize: number,
   expiresInSeconds: number = 300
 ): Promise<string> {
-  const s3 = getR2Client(cfg);
+  const s3 = getR2PresignClient(cfg);
   const cmd = new PutObjectCommand({
     Bucket: cfg.R2_BUCKET,
     Key: fileKey,
     ContentType: mimeType || 'application/octet-stream',
   });
-  const raw = await getSignedUrl(s3, cmd, { expiresIn: expiresInSeconds });
-  return rewriteClientEndpoint(cfg, raw);
+  return getSignedUrl(s3, cmd, { expiresIn: expiresInSeconds });
 }
 
 export async function createPresignedGetUrl(
@@ -81,13 +96,12 @@ export async function createPresignedGetUrl(
   fileKey: string,
   expiresInSeconds: number = 3600
 ): Promise<string> {
-  const s3 = getR2Client(cfg);
+  const s3 = getR2PresignClient(cfg);
   const cmd = new GetObjectCommand({
     Bucket: cfg.R2_BUCKET,
     Key: fileKey,
   });
-  const raw = await getSignedUrl(s3, cmd, { expiresIn: expiresInSeconds });
-  return rewriteClientEndpoint(cfg, raw);
+  return getSignedUrl(s3, cmd, { expiresIn: expiresInSeconds });
 }
 
 export async function headR2Object(
