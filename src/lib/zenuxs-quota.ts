@@ -17,13 +17,14 @@ export interface QuotaSubscriptionResult {
 
 export function signZenuxsHmac(
   secret: string,
+  serviceId: string,
   timestamp: string,
-  method: string,
-  path: string,
+  userEmail: string,
   body: string
 ): string {
-  const payload = `${timestamp}.${method.toUpperCase()}.${path}.${body}`;
-  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  const bodyHash = crypto.createHash('sha256').update(body).digest('hex');
+  const canonical = `${serviceId}\n${timestamp}\n${userEmail}\n${bodyHash}`;
+  return crypto.createHmac('sha256', secret).update(canonical).digest('hex');
 }
 
 export class ZenuxsQuotaClient {
@@ -36,18 +37,21 @@ export class ZenuxsQuotaClient {
     return Boolean(this.cfg.ZENUXS_ACCOUNT_URL && this.cfg.ZENUXS_ACCOUNT_URL.trim().length > 0);
   }
 
-  private buildHeaders(method: string, path: string, bodyStr: string): Record<string, string> {
+  private buildHeaders(userEmail: string, bodyStr: string): Record<string, string> {
+    const serviceId = 'nebron';
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signature = signZenuxsHmac(
       this.cfg.ZENUXS_HMAC_SECRET,
+      serviceId,
       timestamp,
-      method,
-      path,
+      userEmail,
       bodyStr
     );
     return {
       'Content-Type': 'application/json',
+      'X-Zenuxs-Service': serviceId,
       'X-Zenuxs-Timestamp': timestamp,
+      'X-Zenuxs-User': userEmail,
       'X-Zenuxs-Signature': signature,
     };
   }
@@ -62,12 +66,12 @@ export class ZenuxsQuotaClient {
     const bodyStr = JSON.stringify({
       email: userEmail,
       bytes,
-      source: 'nebron-chat',
+      appId: 'nebron',
     });
 
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       method: 'POST',
-      headers: this.buildHeaders('POST', path, bodyStr),
+      headers: this.buildHeaders(userEmail, bodyStr),
       body: bodyStr,
     });
 
@@ -102,7 +106,7 @@ export class ZenuxsQuotaClient {
 
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       method: 'POST',
-      headers: this.buildHeaders('POST', path, bodyStr),
+      headers: this.buildHeaders(userEmail, bodyStr),
       body: bodyStr,
     });
 
@@ -131,7 +135,7 @@ export class ZenuxsQuotaClient {
 
     const res = await this.fetchImpl(`${baseUrl}${path}`, {
       method: 'GET',
-      headers: this.buildHeaders('GET', path, ''),
+      headers: this.buildHeaders(userEmail, JSON.stringify({})),
     });
 
     if (!res.ok) {
@@ -143,12 +147,24 @@ export class ZenuxsQuotaClient {
       );
     }
 
-    const data = (await res.json()) as Partial<QuotaSubscriptionResult>;
+    const data = (await res.json()) as {
+      usedBytes?: number;
+      totalUsedBytes?: number;
+      limitBytes?: number;
+      subscription?: { storageLimitBytes?: number; planName?: string };
+      breakdown?: { nebronChatUsedBytes?: number };
+      nebronChatBytes?: number;
+      planName?: string;
+    };
     return {
-      usedBytes: Number(data.usedBytes ?? 0),
-      limitBytes: Number(data.limitBytes ?? 5 * 1024 * 1024 * 1024),
-      nebronChatBytes: Number(data.nebronChatBytes ?? 0),
-      planName: data.planName ?? 'Standard',
+      usedBytes: Number(data.totalUsedBytes ?? data.usedBytes ?? 0),
+      limitBytes: Number(
+        data.subscription?.storageLimitBytes ?? data.limitBytes ?? 5 * 1024 * 1024 * 1024
+      ),
+      nebronChatBytes: Number(
+        data.breakdown?.nebronChatUsedBytes ?? data.nebronChatBytes ?? 0
+      ),
+      planName: data.subscription?.planName ?? data.planName ?? 'Standard',
     };
   }
 }

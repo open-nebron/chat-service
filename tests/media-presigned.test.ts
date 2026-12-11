@@ -48,11 +48,14 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
         body += chunk;
       });
       req.on('end', () => {
+        const serviceId = String(req.headers['x-zenuxs-service'] || '');
         const ts = String(req.headers['x-zenuxs-timestamp'] || '');
+        const userHeader = String(req.headers['x-zenuxs-user'] || '');
         const sig = String(req.headers['x-zenuxs-signature'] || '');
+        const bodyHash = crypto.createHash('sha256').update(body || JSON.stringify({})).digest('hex');
         const expected = crypto
           .createHmac('sha256', hmacSecret)
-          .update(`${ts}.${(req.method || 'GET').toUpperCase()}.${req.url || '/'}.${body}`)
+          .update(`${serviceId}\n${ts}\n${userHeader}\n${bodyHash}`)
           .digest('hex');
 
         if (!ts || sig !== expected) {
