@@ -19,6 +19,15 @@ import { threadsRoutes } from './routes/threads.js';
 import { searchRoutes } from './routes/search.js';
 import { internalRoutes } from './routes/internal.js';
 import { presenceRoutes } from './routes/presence.js';
+import { mediaRoutes, type MediaR2Adapter } from './routes/media.js';
+import {
+  createPresignedGetUrl,
+  createPresignedPutUrl,
+  deleteR2Object,
+  generateChatMediaKey,
+  headR2Object,
+} from './lib/r2.js';
+import { ZenuxsQuotaClient } from './lib/zenuxs-quota.js';
 import { searchPlugin, type SearchPluginOptions } from './plugins/search.js';
 import { startRequestExpiryJob } from './jobs/request-expiry.js';
 import { startThreadAutoArchiveJob } from './jobs/thread-auto-archive.js';
@@ -28,6 +37,8 @@ declare module 'fastify' {
   interface FastifyInstance {
     config: Config;
     eventConsumer?: RedisStreamEventConsumer;
+    mediaR2?: MediaR2Adapter;
+    zenuxsQuota?: ZenuxsQuotaClient;
   }
 }
 
@@ -38,6 +49,8 @@ export interface BuildAppOptions {
   jwksKeySet?: JwtPluginOptions['keySet'];
   searchClient?: SearchPluginOptions['client'];
   searchService?: SearchPluginOptions['searchService'];
+  mediaR2?: MediaR2Adapter;
+  zenuxsQuota?: ZenuxsQuotaClient;
 }
 
 export async function buildApp(
@@ -164,6 +177,23 @@ export async function buildApp(
     });
   });
 
+  // Decorate R2 media & Zenuxs quota services at root scope before registering routes
+  const mediaR2: MediaR2Adapter = options.mediaR2 ?? {
+    generateKey: (userId, mimeType, isEncrypted) =>
+      generateChatMediaKey(userId, mimeType, isEncrypted),
+    createPresignedPutUrl: (fileKey, mimeType, fileSize) =>
+      createPresignedPutUrl(cfg, fileKey, mimeType, fileSize, 300),
+    createPresignedGetUrl: (fileKey) => createPresignedGetUrl(cfg, fileKey, 3600),
+    headObject: async (fileKey) => {
+      const head = await headR2Object(cfg, fileKey);
+      return head ? { contentLength: head.ContentLength } : null;
+    },
+    deleteObject: (fileKey) => deleteR2Object(cfg, fileKey),
+  };
+  const zenuxsQuota = options.zenuxsQuota ?? new ZenuxsQuotaClient(cfg);
+  app.decorate('mediaR2', mediaR2);
+  app.decorate('zenuxsQuota', zenuxsQuota);
+
   // Register routes
   await app.register(healthRoutes);
   await app.register(conversationsRoutes);
@@ -172,6 +202,7 @@ export async function buildApp(
   await app.register(searchRoutes);
   await app.register(internalRoutes);
   await app.register(presenceRoutes);
+  await app.register(mediaRoutes);
 
   // Start Redis stream event consumer for nebron.events
   if (isRealRedis && cfg.REDIS_URL) {

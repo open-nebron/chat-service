@@ -1870,6 +1870,22 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       } else {
         await fastify.repos.messages.adminDelete(id, messageId);
       }
+
+      if (msg.fileKey) {
+        try {
+          await fastify.mediaR2?.deleteObject(msg.fileKey);
+        } catch (err) {
+          request.log.warn({ err: (err as Error).message }, 'Failed to delete R2 object for deleted message');
+        }
+        if (msg.fileSize && msg.fileSize > 0) {
+          const userEmail = request.user?.email || `${msg.senderId || currentUserId}@nebron.local`;
+          try {
+            await fastify.zenuxsQuota?.refundQuota(userEmail, msg.fileSize);
+          } catch (err) {
+            request.log.warn({ err: (err as Error).message }, 'Failed to refund quota for deleted message');
+          }
+        }
+      }
       try {
         await fastify.search.deleteMessage(messageId);
       } catch (err) {

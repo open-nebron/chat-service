@@ -100,7 +100,8 @@ export async function setupTestKeyspace(
 
 export async function createRealTestApp(
   keyspaceContext: TestKeyspaceContext,
-  configOverrides?: Partial<Config>
+  configOverrides?: Partial<Config>,
+  extraAppOptions?: Partial<import('../src/app.js').BuildAppOptions>
 ) {
   const { jwks } = await initTestAuth();
 
@@ -134,6 +135,13 @@ export async function createRealTestApp(
     PRESENCE_TTL_SECONDS: 3600,
     MEILI_HOST: 'http://127.0.0.1:7700',
     MEILI_MASTER_KEY: 'masterKeyChangeMeInProd123',
+    R2_ENDPOINT: 'http://127.0.0.1:9000',
+    R2_ACCESS_KEY_ID: 'minioadmin',
+    R2_SECRET_ACCESS_KEY: 'minioadmin',
+    R2_BUCKET: 'nebron-media',
+    R2_PUBLIC_BASE_URL: 'http://127.0.0.1:9000/nebron-media',
+    ZENUXS_ACCOUNT_URL: '',
+    ZENUXS_HMAC_SECRET: 'test-zenuxs-hmac-secret',
     ...configOverrides,
   };
 
@@ -142,6 +150,7 @@ export async function createRealTestApp(
     scyllaClient: keyspaceContext.client,
     redisClient: redis,
     jwksKeySet: jwks,
+    ...extraAppOptions,
   });
 
   return { app, redis };

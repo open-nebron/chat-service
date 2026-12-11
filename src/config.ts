@@ -42,6 +42,14 @@ export const configSchema = z.object({
   PRESENCE_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
   MEILI_HOST: z.string().default('http://localhost:7700'),
   MEILI_MASTER_KEY: z.string().default('masterKeyChangeMeInProd123'),
+  R2_ENDPOINT: z.string().default('http://localhost:9000'),
+  R2_CLIENT_ENDPOINT: z.string().optional(),
+  R2_ACCESS_KEY_ID: z.string().default('minioadmin'),
+  R2_SECRET_ACCESS_KEY: z.string().default('minioadmin'),
+  R2_BUCKET: z.string().default('nebron-media'),
+  R2_PUBLIC_BASE_URL: z.string().default('http://localhost:9000/nebron-media'),
+  ZENUXS_ACCOUNT_URL: z.string().default(''),
+  ZENUXS_HMAC_SECRET: z.string().default('dev-zenuxs-hmac-secret-change-me'),
 });
 
 export type Config = z.infer<typeof configSchema>;

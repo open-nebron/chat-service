@@ -131,6 +131,10 @@ export async function runMigrations(
         recipient_encryption text,
         components      text,
         interaction_id  text,
+        file_key        text,
+        file_size       bigint,
+        mime_type       text,
+        is_encrypted    boolean,
         PRIMARY KEY ((conversation_id), message_id)
       ) WITH CLUSTERING ORDER BY (message_id DESC)
     `);
@@ -227,6 +231,30 @@ export async function runMigrations(
 
     try {
       await client.execute(`ALTER TABLE "${keyspace}".messages ADD interaction_id text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD file_key text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD file_size bigint`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD mime_type text`);
+    } catch {
+      // Ignore if column already exists
+    }
+
+    try {
+      await client.execute(`ALTER TABLE "${keyspace}".messages ADD is_encrypted boolean`);
     } catch {
       // Ignore if column already exists
     }
