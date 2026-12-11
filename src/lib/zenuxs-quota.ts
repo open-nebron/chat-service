@@ -10,10 +10,14 @@ export interface QuotaReservationResult {
 
 export interface QuotaSubscriptionResult {
   storageSynced: boolean;
-  usedBytes: number;
   limitBytes: number;
-  nebronChatBytes?: number;
-  driveFilesBytes?: number;
+  totalUsedBytes: number;
+  remainingBytes: number;
+  breakdown: {
+    driveBytes: number;
+    nebronBytes: number;
+    otherBytes: number;
+  };
   planName?: string;
 }
 
@@ -130,13 +134,18 @@ export class ZenuxsQuotaClient {
   }
 
   async getSubscription(zenuxsUserId: string | null | undefined): Promise<QuotaSubscriptionResult> {
+    const defaultLimit = 5 * 1024 * 1024 * 1024;
     if (!this.isConfigured()) {
       return {
         storageSynced: true,
-        usedBytes: 0,
-        limitBytes: 5 * 1024 * 1024 * 1024,
-        nebronChatBytes: 0,
-        driveFilesBytes: 0,
+        limitBytes: defaultLimit,
+        totalUsedBytes: 0,
+        remainingBytes: defaultLimit,
+        breakdown: {
+          driveBytes: 0,
+          nebronBytes: 0,
+          otherBytes: 0,
+        },
         planName: 'Free',
       };
     }
@@ -144,10 +153,14 @@ export class ZenuxsQuotaClient {
     if (!zenuxsUserId) {
       return {
         storageSynced: false,
-        usedBytes: 0,
-        limitBytes: 5 * 1024 * 1024 * 1024,
-        nebronChatBytes: 0,
-        driveFilesBytes: 0,
+        limitBytes: defaultLimit,
+        totalUsedBytes: 0,
+        remainingBytes: defaultLimit,
+        breakdown: {
+          driveBytes: 0,
+          nebronBytes: 0,
+          otherBytes: 0,
+        },
         planName: 'Syncing',
       };
     }
@@ -170,25 +183,47 @@ export class ZenuxsQuotaClient {
     }
 
     const data = (await res.json()) as {
-      usedBytes?: number;
-      totalUsedBytes?: number;
       limitBytes?: number;
+      totalUsedBytes?: number;
+      remainingBytes?: number;
+      usedBytes?: number;
       subscription?: { storageLimitBytes?: number; planName?: string };
-      breakdown?: { driveFilesUsedBytes?: number; nebronChatUsedBytes?: number };
-      nebronChatBytes?: number;
+      breakdown?: {
+        driveBytes?: number;
+        nebronBytes?: number;
+        otherBytes?: number;
+        driveFilesUsedBytes?: number;
+        nebronChatUsedBytes?: number;
+      };
       planName?: string;
     };
+    const limitBytes = Number(
+      data.limitBytes ?? data.subscription?.storageLimitBytes ?? defaultLimit
+    );
+    const driveBytes = Number(
+      data.breakdown?.driveBytes ?? data.breakdown?.driveFilesUsedBytes ?? 0
+    );
+    const nebronBytes = Number(
+      data.breakdown?.nebronBytes ?? data.breakdown?.nebronChatUsedBytes ?? 0
+    );
+    const otherBytes = Number(data.breakdown?.otherBytes ?? 0);
+    const totalUsedBytes = Number(
+      data.totalUsedBytes ?? data.usedBytes ?? (driveBytes + nebronBytes + otherBytes)
+    );
+    const remainingBytes = Number(
+      data.remainingBytes ?? Math.max(0, limitBytes - totalUsedBytes)
+    );
     return {
       storageSynced: true,
-      usedBytes: Number(data.totalUsedBytes ?? data.usedBytes ?? 0),
-      limitBytes: Number(
-        data.subscription?.storageLimitBytes ?? data.limitBytes ?? 5 * 1024 * 1024 * 1024
-      ),
-      nebronChatBytes: Number(
-        data.breakdown?.nebronChatUsedBytes ?? data.nebronChatBytes ?? 0
-      ),
-      driveFilesBytes: Number(data.breakdown?.driveFilesUsedBytes ?? 0),
-      planName: data.subscription?.planName ?? data.planName ?? 'Standard',
+      limitBytes,
+      totalUsedBytes,
+      remainingBytes,
+      breakdown: {
+        driveBytes,
+        nebronBytes,
+        otherBytes,
+      },
+      planName: data.planName ?? data.subscription?.planName ?? 'Standard',
     };
   }
 }

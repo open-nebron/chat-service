@@ -90,13 +90,15 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              subscription: { storageLimitBytes: 5 * 1024 * 1024 * 1024, planName: 'Pro' },
-              breakdown: {
-                driveFilesUsedBytes: 100 * 1024 * 1024,
-                nebronChatUsedBytes: 50 * 1024 * 1024,
-              },
+              limitBytes: 5 * 1024 * 1024 * 1024,
               totalUsedBytes: 150 * 1024 * 1024,
               remainingBytes: 5 * 1024 * 1024 * 1024 - 150 * 1024 * 1024,
+              breakdown: {
+                driveBytes: 100 * 1024 * 1024,
+                nebronBytes: 50 * 1024 * 1024,
+                otherBytes: 0,
+              },
+              planName: 'Pro',
             })
           );
           return;
@@ -244,9 +246,14 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
     });
     expect(quotaRes.statusCode).toBe(200);
     expect(quotaRes.json()).toMatchObject({
-      usedBytes: 150 * 1024 * 1024,
       limitBytes: 5 * 1024 * 1024 * 1024,
-      nebronChatBytes: 50 * 1024 * 1024,
+      totalUsedBytes: 150 * 1024 * 1024,
+      remainingBytes: 5 * 1024 * 1024 * 1024 - 150 * 1024 * 1024,
+      breakdown: {
+        driveBytes: 100 * 1024 * 1024,
+        nebronBytes: 50 * 1024 * 1024,
+        otherBytes: 0,
+      },
     });
   });
 });
