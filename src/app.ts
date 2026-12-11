@@ -21,6 +21,11 @@ import { internalRoutes } from './routes/internal.js';
 import { presenceRoutes } from './routes/presence.js';
 import { mediaRoutes, type MediaR2Adapter } from './routes/media.js';
 import {
+  connectMediaLibraryRepo,
+  InMemoryMediaLibraryRepository,
+  type MediaLibraryRepository,
+} from './db/media-library.js';
+import {
   createPresignedGetUrl,
   createPresignedPutUrl,
   deleteR2Object,
@@ -39,6 +44,7 @@ declare module 'fastify' {
     eventConsumer?: RedisStreamEventConsumer;
     mediaR2?: MediaR2Adapter;
     zenuxsQuota?: ZenuxsQuotaClient;
+    mediaLibrary?: MediaLibraryRepository;
   }
 }
 
@@ -51,6 +57,7 @@ export interface BuildAppOptions {
   searchService?: SearchPluginOptions['searchService'];
   mediaR2?: MediaR2Adapter;
   zenuxsQuota?: ZenuxsQuotaClient;
+  mediaLibraryRepo?: MediaLibraryRepository;
 }
 
 export async function buildApp(
@@ -116,6 +123,25 @@ export async function buildApp(
     client: options.searchClient,
     searchService: options.searchService,
   });
+
+  // Connect MongoDB media library index (or in-memory fallback in tests)
+  const useInMemoryMedia =
+    cfg.NODE_ENV === 'test' || process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+  let mediaLibraryRepo: MediaLibraryRepository;
+  if (options.mediaLibraryRepo) {
+    mediaLibraryRepo = options.mediaLibraryRepo;
+  } else if (useInMemoryMedia) {
+    mediaLibraryRepo = new InMemoryMediaLibraryRepository();
+  } else {
+    const mongoConn = await connectMediaLibraryRepo(cfg.MONGO_URL, app.log);
+    mediaLibraryRepo = mongoConn.repo;
+    if (mongoConn.client) {
+      app.addHook('onClose', async () => {
+        await mongoConn.client!.close().catch(() => {});
+      });
+    }
+  }
+  app.decorate('mediaLibrary', mediaLibraryRepo);
 
   // Register websocket plugin
   await app.register(wsPlugin);

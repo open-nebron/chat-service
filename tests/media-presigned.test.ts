@@ -194,6 +194,32 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
     expect(stored?.mimeType).toBe('video/mp4');
     expect(stored?.isEncrypted).toBe(true);
 
+    // Verify indexed in user_media_library for both sender and receiver
+    const senderEntries = await app.mediaLibrary!.listByUser(userA);
+    expect(senderEntries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          userId: userA,
+          fileKey,
+          fileSize: 10240,
+          mimeType: 'video/mp4',
+          mediaType: 'video',
+          conversationId: conv.id,
+          messageId: message.id,
+        }),
+      ])
+    );
+    const receiverEntries = await app.mediaLibrary!.listByUser(userB);
+    expect(receiverEntries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          userId: userB,
+          fileKey,
+          mediaType: 'video',
+        }),
+      ])
+    );
+
     // 4. Delete message -> deletes from R2 + refunds quota
     const delRes = await app.inject({
       method: 'DELETE',

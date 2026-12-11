@@ -11,6 +11,7 @@ import {
   headR2Object,
 } from '../lib/r2.js';
 import { ZenuxsQuotaClient } from '../lib/zenuxs-quota.js';
+import type { MediaLibraryRepository } from '../db/media-library.js';
 
 export interface MediaR2Adapter {
   generateKey: (userId: string, mimeType: string, isEncrypted: boolean) => string;
@@ -51,6 +52,7 @@ const urlQuerySchema = z.object({
 export interface MediaRoutesOptions {
   r2?: MediaR2Adapter;
   quotaClient?: ZenuxsQuotaClient;
+  mediaLibrary?: MediaLibraryRepository;
 }
 
 export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastify, opts) => {
@@ -68,6 +70,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
   };
 
   const quotaClient = opts.quotaClient ?? fastify.zenuxsQuota ?? new ZenuxsQuotaClient(fastify.config);
+  const mediaLibrary = opts.mediaLibrary ?? fastify.mediaLibrary;
 
   // POST /media/reserve
   fastify.post(
@@ -166,6 +169,27 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
         mimeType,
         isEncrypted,
       });
+
+      if (mediaLibrary) {
+        const indexTargets = new Set<string>([userId, ...conv.memberIds]);
+        await Promise.all(
+          Array.from(indexTargets).map((targetUserId) =>
+            mediaLibrary
+              .upsertEntry({
+                userId: targetUserId,
+                fileKey,
+                fileSize,
+                mimeType,
+                conversationId,
+                messageId: msg.id,
+                createdAt: msg.createdAt,
+              })
+              .catch((err) => {
+                request.log.warn({ err, targetUserId, fileKey }, 'media_library_index_failed');
+              })
+          )
+        );
+      }
 
       const lastBody = isEncrypted ? '[Encrypted Media]' : `[Media: ${mimeType}]`;
       for (const memberId of conv.memberIds) {

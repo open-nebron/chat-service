@@ -2,6 +2,7 @@ import type { Redis } from 'ioredis';
 import type { WebSocket } from 'ws';
 import type { SocketRateLimiter } from './rate-limit.js';
 import { isPeerBlocked } from '../lib/block-check.js';
+import type { UpsertMediaLibraryInput } from '../db/media-library.js';
 
 export interface ExtendedWebSocket extends WebSocket {
   id: string;
@@ -21,15 +22,24 @@ export class SubscriptionManager {
   private readonly commandRedis: Redis;
   private readonly coreUrl?: string;
   private readonly internalToken?: string;
+  private readonly onMediaMessageDelivered?: (entry: UpsertMediaLibraryInput) => void;
   private readonly channelSockets = new Map<string, Set<ExtendedWebSocket>>();
   private readonly socketChannels = new Map<ExtendedWebSocket, Set<string>>();
   private readonly userSockets = new Map<string, Set<ExtendedWebSocket>>();
   private isClosing = false;
 
-  constructor(redis: Redis, opts?: { coreUrl?: string; internalToken?: string }) {
+  constructor(
+    redis: Redis,
+    opts?: {
+      coreUrl?: string;
+      internalToken?: string;
+      onMediaMessageDelivered?: (entry: UpsertMediaLibraryInput) => void;
+    }
+  ) {
     this.commandRedis = redis;
     this.coreUrl = opts?.coreUrl;
     this.internalToken = opts?.internalToken;
+    this.onMediaMessageDelivered = opts?.onMediaMessageDelivered;
     if (typeof (redis as any)?.duplicate === 'function') {
       this.subscriberRedis = redis.duplicate({ lazyConnect: false });
       if (this.subscriberRedis.status === 'wait') {
@@ -312,6 +322,22 @@ export class SubscriptionManager {
               });
             continue;
           }
+        }
+      }
+
+      if (cleanPayload.type === 'message.new') {
+        const msg = cleanPayload.payload?.message;
+        const senderId = cleanPayload.payload?.senderId;
+        if (msg?.fileKey && socket.userId && socket.userId !== senderId) {
+          this.onMediaMessageDelivered?.({
+            userId: socket.userId,
+            fileKey: String(msg.fileKey),
+            fileSize: Number(msg.fileSize || 0),
+            mimeType: String(msg.mimeType || 'application/octet-stream'),
+            conversationId: String(cleanPayload.payload?.conversationId || msg.conversationId || ''),
+            messageId: String(msg.id || ''),
+            createdAt: msg.createdAt ? new Date(msg.createdAt) : new Date(),
+          });
         }
       }
 

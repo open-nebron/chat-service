@@ -50,6 +50,7 @@ export const configSchema = z.object({
   R2_PUBLIC_BASE_URL: z.string().default('http://localhost:9000/nebron-media'),
   ZENUXS_ACCOUNT_URL: z.string().default(''),
   ZENUXS_HMAC_SECRET: z.string().default('dev-zenuxs-hmac-secret-change-me'),
+  MONGO_URL: z.string().default('mongodb://localhost:27017/nebron_core'),
 });
 
 export type Config = z.infer<typeof configSchema>;

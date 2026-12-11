@@ -29,6 +29,9 @@ const plugin: FastifyPluginAsync = async (fastify) => {
   const subscriptionManager = new SubscriptionManager(fastify.redis, {
     coreUrl: fastify.config.CORE_URL,
     internalToken: fastify.config.INTERNAL_TOKEN,
+    onMediaMessageDelivered: (entry) => {
+      fastify.mediaLibrary?.upsertEntry(entry).catch(() => {});
+    },
   });
 
   fastify.decorate('presenceManager', presenceManager);
