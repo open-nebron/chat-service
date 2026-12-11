@@ -651,4 +651,35 @@ export class MessagesRepository {
 
     return { messages, hasMore, nextCursor };
   }
+
+  async markMediaDeleted(
+    conversationId: string,
+    messageId: string
+  ): Promise<Message | null> {
+    const msg = await this.getById(conversationId, messageId);
+    if (!msg) {
+      return null;
+    }
+
+    const nextBody =
+      msg.body && msg.body.trim().length > 0 ? msg.body : '[media deleted]';
+
+    await this.client.execute(
+      'UPDATE messages SET body = ?, file_key = null, file_size = null, mime_type = null WHERE conversation_id = ? AND message_id = ?',
+      [
+        nextBody,
+        cassandra.types.Uuid.fromString(conversationId),
+        cassandra.types.TimeUuid.fromString(messageId),
+      ],
+      { prepare: true }
+    );
+
+    return {
+      ...msg,
+      body: nextBody,
+      fileKey: null,
+      fileSize: null,
+      mimeType: null,
+    };
+  }
 }

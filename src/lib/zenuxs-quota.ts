@@ -21,6 +21,19 @@ export interface QuotaSubscriptionResult {
   planName?: string;
 }
 
+export interface ZenuxsDriveFile {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  updatedAt: string | null;
+}
+
+export interface ZenuxsDriveListResult {
+  files: ZenuxsDriveFile[];
+  connected: boolean;
+}
+
 export function signZenuxsHmac(
   secret: string,
   serviceId: string,
@@ -225,5 +238,51 @@ export class ZenuxsQuotaClient {
       },
       planName: data.planName ?? data.subscription?.planName ?? 'Standard',
     };
+  }
+
+  async listZenuxsDriveFiles(
+    zenuxsUserId: string | null | undefined
+  ): Promise<ZenuxsDriveListResult> {
+    if (!this.isConfigured() || !zenuxsUserId) {
+      return { files: [], connected: false };
+    }
+
+    const baseUrl = this.cfg.ZENUXS_ACCOUNT_URL.replace(/\/+$/, '');
+    const path = `/zenuxs-storage/files?userId=${encodeURIComponent(zenuxsUserId)}`;
+    const bodyStr = JSON.stringify({ operation: 'list', path: '' });
+
+    const res = await this.fetchImpl(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: this.buildHeaders(zenuxsUserId, bodyStr),
+      body: bodyStr,
+    });
+
+    if (!res.ok) {
+      return { files: [], connected: false };
+    }
+
+    const data = (await res.json().catch(() => ({}))) as {
+      files?: Array<Record<string, unknown>>;
+      items?: Array<Record<string, unknown>>;
+    };
+    const rawFiles = Array.isArray(data.files)
+      ? data.files
+      : Array.isArray(data.items)
+        ? data.items
+        : [];
+
+    const files: ZenuxsDriveFile[] = rawFiles.map((f) => ({
+      id: String(f.id ?? f.key ?? f.path ?? f.name ?? ''),
+      name: String(f.name ?? f.key ?? 'Untitled'),
+      size: Number(f.size ?? 0),
+      mimeType: String(f.mimeType ?? f.contentType ?? 'application/octet-stream'),
+      updatedAt: f.updatedAt
+        ? String(f.updatedAt)
+        : f.lastModified
+          ? String(f.lastModified)
+          : null,
+    }));
+
+    return { files, connected: true };
   }
 }

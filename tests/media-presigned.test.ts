@@ -104,6 +104,24 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
           return;
         }
 
+        if (req.url?.startsWith('/zenuxs-storage/files') && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              files: [
+                {
+                  id: 'drive-file-1',
+                  name: 'vacation.png',
+                  size: 2048000,
+                  mimeType: 'image/png',
+                  updatedAt: '2026-12-10T10:00:00.000Z',
+                },
+              ],
+            })
+          );
+          return;
+        }
+
         res.writeHead(404);
         res.end();
       });
@@ -280,6 +298,96 @@ describe('STAGE 1: Presigned R2 Uploads, Zenuxs Quota Ledger & Delete Flow', () 
         nebronBytes: 50 * 1024 * 1024,
         otherBytes: 0,
       },
+    });
+  });
+
+  it('lists, filters, sorts, and deletes media in /media/library and proxies /media/zenuxs-drive', async () => {
+    const tokenA = await createTestToken(userA, { email: 'alice@example.com', zenuxsUserId: zenuxsUserIdA });
+    const conv = await app.repos.conversations.createDirect(userA, userB, userA);
+
+    // Seed two media items: an image (5 KB) and a video (20 KB)
+    const imgReserve = await app.inject({
+      method: 'POST',
+      url: '/media/reserve',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      payload: { fileSize: 5120, mimeType: 'image/png', isEncrypted: false },
+    });
+    const imgKey = imgReserve.json().fileKey as string;
+    r2Objects.set(imgKey, { size: 5120, mimeType: 'image/png' });
+    await app.inject({
+      method: 'POST',
+      url: '/media/confirm',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      payload: {
+        fileKey: imgKey,
+        fileSize: 5120,
+        mimeType: 'image/png',
+        isEncrypted: false,
+        conversationId: conv.id,
+      },
+    });
+
+    const vidReserve = await app.inject({
+      method: 'POST',
+      url: '/media/reserve',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      payload: { fileSize: 20480, mimeType: 'video/mp4', isEncrypted: false },
+    });
+    const vidKey = vidReserve.json().fileKey as string;
+    r2Objects.set(vidKey, { size: 20480, mimeType: 'video/mp4' });
+    const vidConfirm = await app.inject({
+      method: 'POST',
+      url: '/media/confirm',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      payload: {
+        fileKey: vidKey,
+        fileSize: 20480,
+        mimeType: 'video/mp4',
+        isEncrypted: false,
+        conversationId: conv.id,
+      },
+    });
+    const vidMessageId = vidConfirm.json().message.id as string;
+
+    // 1. Filter by type=video
+    const vidListRes = await app.inject({
+      method: 'GET',
+      url: '/media/library?type=video&sort=size',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    expect(vidListRes.statusCode).toBe(200);
+    const vidList = vidListRes.json();
+    expect(vidList.totalCount).toBeGreaterThanOrEqual(1);
+    expect(vidList.items.every((i: any) => i.mediaType === 'video')).toBe(true);
+
+    // 2. Delete video from library -> deletes from R2, refunds quota, removes from library, marks message [media deleted]
+    const delLibRes = await app.inject({
+      method: 'DELETE',
+      url: `/media/library/${vidKey}`,
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    expect(delLibRes.statusCode).toBe(200);
+    expect(delLibRes.json()).toMatchObject({ ok: true, fileKey: vidKey, refundedBytes: 20480 });
+    expect(r2Objects.has(vidKey)).toBe(false);
+    expect(refundedLog).toContainEqual({ userId: zenuxsUserIdA, bytes: 20480 });
+
+    const updatedMsg = await app.repos.messages.getById(conv.id, vidMessageId);
+    expect(updatedMsg?.body).toBe('[media deleted]');
+    expect(updatedMsg?.fileKey).toBeNull();
+
+    const afterEntries = await app.mediaLibrary!.listByUser(userA);
+    expect(afterEntries.some((e) => e.fileKey === vidKey)).toBe(false);
+
+    // 3. Proxy /media/zenuxs-drive
+    const driveRes = await app.inject({
+      method: 'GET',
+      url: '/media/zenuxs-drive',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    expect(driveRes.statusCode).toBe(200);
+    expect(driveRes.json()).toMatchObject({
+      connected: true,
+      files: [expect.objectContaining({ id: 'drive-file-1', name: 'vacation.png' })],
     });
   });
 });

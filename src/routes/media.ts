@@ -11,7 +11,11 @@ import {
   headR2Object,
 } from '../lib/r2.js';
 import { ZenuxsQuotaClient } from '../lib/zenuxs-quota.js';
-import type { MediaLibraryRepository } from '../db/media-library.js';
+import type {
+  MediaLibraryRepository,
+  MediaSortOption,
+  MediaType,
+} from '../db/media-library.js';
 
 export interface MediaR2Adapter {
   generateKey: (userId: string, mimeType: string, isEncrypted: boolean) => string;
@@ -48,6 +52,100 @@ const refundSchema = z.object({
 const urlQuerySchema = z.object({
   fileKey: z.string().min(1).max(500),
 });
+
+const libraryQuerySchema = z.object({
+  type: z.enum(['all', 'image', 'video', 'audio', 'doc', 'document']).optional(),
+  conversationId: z.string().optional(),
+  search: z.string().max(200).optional(),
+  sort: z.enum(['size', 'date', 'newest', 'oldest']).optional().default('newest'),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  offset: z.coerce.number().int().min(0).optional().default(0),
+});
+
+function normalizeTypeFilter(raw?: string): MediaType | undefined {
+  if (!raw || raw === 'all') return undefined;
+  if (raw === 'doc') return 'document';
+  if (raw === 'image' || raw === 'video' || raw === 'audio' || raw === 'document') {
+    return raw;
+  }
+  return undefined;
+}
+
+async function resolveConversationNames(
+  fastify: Parameters<FastifyPluginAsync>[0],
+  userId: string,
+  conversationIds: string[]
+): Promise<Map<string, string>> {
+  const nameMap = new Map<string, string>();
+  if (conversationIds.length === 0) return nameMap;
+
+  const uniqueIds = Array.from(new Set(conversationIds));
+  const convs = await Promise.all(
+    uniqueIds.map((id) =>
+      fastify.repos.conversations.getById(id).catch(() => null)
+    )
+  );
+
+  const peerIdsToFetch = new Set<string>();
+  const convById = new Map<string, Awaited<ReturnType<typeof fastify.repos.conversations.getById>>>();
+
+  for (let i = 0; i < uniqueIds.length; i++) {
+    const id = uniqueIds[i]!;
+    const conv = convs[i] ?? null;
+    convById.set(id, conv);
+    if (conv?.name) {
+      nameMap.set(id, conv.name);
+    } else if (conv?.kind === 'direct') {
+      const peerId = conv.memberIds.find((m) => m !== userId);
+      if (peerId) peerIdsToFetch.add(peerId);
+    }
+  }
+
+  const peerNames = new Map<string, string>();
+  if (peerIdsToFetch.size > 0 && fastify.config.CORE_URL) {
+    await Promise.all(
+      Array.from(peerIdsToFetch).map(async (peerId) => {
+        try {
+          const res = await fetch(
+            `${fastify.config.CORE_URL}/users/${encodeURIComponent(peerId)}`,
+            {
+              headers: {
+                'x-internal-token': fastify.config.INTERNAL_TOKEN,
+              },
+              signal: AbortSignal.timeout(2000),
+            }
+          );
+          if (res.ok) {
+            const data = (await res.json()) as {
+              displayName?: string;
+              username?: string;
+              name?: string;
+            };
+            const label = data.displayName || data.name || data.username;
+            if (label) peerNames.set(peerId, label);
+          }
+        } catch {
+          // Best-effort peer name lookup
+        }
+      })
+    );
+  }
+
+  for (const id of uniqueIds) {
+    if (nameMap.has(id)) continue;
+    const conv = convById.get(id);
+    if (conv?.kind === 'direct') {
+      const peerId = conv.memberIds.find((m) => m !== userId);
+      nameMap.set(id, (peerId && peerNames.get(peerId)) || 'Direct Message');
+    } else if (conv?.kind) {
+      nameMap.set(id, 'Space Channel');
+    } else {
+      nameMap.set(id, id);
+    }
+  }
+
+  return nameMap;
+}
 
 export interface MediaRoutesOptions {
   r2?: MediaR2Adapter;
@@ -297,6 +395,171 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
       const zenuxsUserId = request.user?.zenuxsUserId ?? null;
       const quota = await quotaClient.getSubscription(zenuxsUserId);
       return reply.status(200).send(quota);
+    }
+  );
+
+  // GET /media/library
+  fastify.get(
+    '/media/library',
+    { preHandler: [fastify.authenticate] },
+    async (request, reply) => {
+      const parsed = libraryQuerySchema.safeParse(request.query ?? {});
+      if (!parsed.success) {
+        throw new AppError('invalid_payload', parsed.error.message, 400);
+      }
+
+      const userId = request.user!.userId;
+      if (!mediaLibrary) {
+        return reply.status(200).send({
+          items: [],
+          totalCount: 0,
+          totalSize: 0,
+          limit: parsed.data.limit,
+          offset: parsed.data.offset,
+          stats: { dailyUsage: [], topChats: [] },
+        });
+      }
+
+      const { type, conversationId, search, sort, limit, offset } = parsed.data;
+      if (conversationId && !isValidUuid(conversationId)) {
+        throw new AppError('invalid_uuid', 'Invalid conversationId', 400);
+      }
+
+      const allUserEntries = await mediaLibrary.listByUser(userId);
+      const nameMap = await resolveConversationNames(
+        fastify,
+        userId,
+        allUserEntries.map((e) => e.conversationId)
+      );
+
+      let matchingConvIds: string[] | undefined;
+      if (search && search.trim().length > 0) {
+        const needle = search.trim().toLowerCase();
+        matchingConvIds = Array.from(nameMap.entries())
+          .filter(
+            ([id, convName]) =>
+              convName.toLowerCase().includes(needle) ||
+              id.toLowerCase().includes(needle)
+          )
+          .map(([id]) => id);
+      }
+
+      const result = await mediaLibrary.queryByUser({
+        userId,
+        type: normalizeTypeFilter(type),
+        conversationId,
+        conversationIds: matchingConvIds,
+        sort: sort as MediaSortOption,
+        limit,
+        offset,
+      });
+
+      const stats = await mediaLibrary.getStatsByUser(userId, 30);
+
+      return reply.status(200).send({
+        items: result.items.map((item) => ({
+          fileKey: item.fileKey,
+          fileSize: item.fileSize,
+          mimeType: item.mimeType,
+          mediaType: item.mediaType,
+          conversationId: item.conversationId,
+          conversationName: nameMap.get(item.conversationId) ?? item.conversationId,
+          messageId: item.messageId,
+          createdAt: item.createdAt.toISOString(),
+        })),
+        totalCount: result.totalCount,
+        totalSize: result.totalSize,
+        limit,
+        offset,
+        stats: {
+          dailyUsage: stats.dailyUsage,
+          topChats: stats.topChats.map((c) => ({
+            ...c,
+            conversationName: nameMap.get(c.conversationId) ?? c.conversationId,
+          })),
+        },
+      });
+    }
+  );
+
+  // DELETE /media/library/*
+  fastify.delete(
+    '/media/library/*',
+    { preHandler: [fastify.authenticate] },
+    async (request, reply) => {
+      const userId = request.user!.userId;
+      const zenuxsUserId = request.user?.zenuxsUserId ?? null;
+      const rawKey = String((request.params as { '*': string })['*'] || '');
+      const fileKey = decodeURIComponent(rawKey).trim();
+
+      if (!fileKey) {
+        throw new AppError('invalid_payload', 'fileKey is required', 400);
+      }
+      if (!mediaLibrary) {
+        throw new NotFoundError('media_not_found', 'Media library unavailable');
+      }
+
+      const entry = await mediaLibrary.findByUserAndKey(userId, fileKey);
+      if (!entry) {
+        throw new NotFoundError('media_not_found', 'Media item not found in your library');
+      }
+
+      await r2.deleteObject(fileKey);
+
+      let refundedBytes = 0;
+      if (zenuxsUserId && entry.fileSize > 0 && fileKey.startsWith(`chat-media/${userId}/`)) {
+        await quotaClient.refundQuota(zenuxsUserId, entry.fileSize);
+        refundedBytes = entry.fileSize;
+      }
+
+      await mediaLibrary.deleteByFileKey(fileKey);
+
+      if (entry.conversationId && entry.messageId) {
+        await fastify.repos.messages
+          .markMediaDeleted(entry.conversationId, entry.messageId)
+          .catch(() => null);
+
+        const wsPayload = JSON.stringify({
+          type: 'message.media_deleted',
+          payload: {
+            conversationId: entry.conversationId,
+            messageId: entry.messageId,
+            fileKey,
+          },
+        });
+
+        await fastify.redis
+          .publish(`ws:conv:${entry.conversationId}`, wsPayload)
+          .catch(() => {});
+
+        const conv = await fastify.repos.conversations
+          .getById(entry.conversationId)
+          .catch(() => null);
+        if (conv) {
+          await Promise.all(
+            conv.memberIds.map((memberId) =>
+              fastify.redis.publish(`ws:user:${memberId}`, wsPayload).catch(() => {})
+            )
+          );
+        }
+      }
+
+      return reply.status(200).send({
+        ok: true,
+        fileKey,
+        refundedBytes,
+      });
+    }
+  );
+
+  // GET /media/zenuxs-drive
+  fastify.get(
+    '/media/zenuxs-drive',
+    { preHandler: [fastify.authenticate] },
+    async (request, reply) => {
+      const zenuxsUserId = request.user?.zenuxsUserId ?? null;
+      const result = await quotaClient.listZenuxsDriveFiles(zenuxsUserId);
+      return reply.status(200).send(result);
     }
   );
 };
