@@ -155,7 +155,7 @@ describe('E2E-3 1:1 DM Encryption & Conversation Lock', () => {
     expect(msg.body).toBeNull();
     expect(msg.envelope).toEqual(envelope);
 
-    // Verify conversation is now encryptionLocked=true in GET /conversations
+    // GET /conversations keeps encryptionLocked=false while E2E is disabled
     const listRes = await app.inject({
       method: 'GET',
       url: '/conversations',
@@ -164,8 +164,8 @@ describe('E2E-3 1:1 DM Encryption & Conversation Lock', () => {
     expect(listRes.statusCode).toBe(200);
     const convItem = listRes.json().data.find((c: any) => c.id === convId);
     expect(convItem).toBeDefined();
-    expect(convItem.encryptionLocked).toBe(true);
-    expect(convItem.encryption_locked).toBe(true);
+    expect(convItem.encryptionLocked).toBe(false);
+    expect(convItem.encryption_locked).toBe(false);
 
     // Verify GET messages preserves envelope and body=null
     const msgsRes = await app.inject({
@@ -194,15 +194,15 @@ describe('E2E-3 1:1 DM Encryption & Conversation Lock', () => {
       meiliClient.index('messages').getDocument(msg.id)
     ).rejects.toThrow();
 
-    // Subsequent plaintext send MUST be rejected with 403 encryption_required
+    // Subsequent plaintext send is allowed when E2E is disabled
     const plainAfterLock = await app.inject({
       method: 'POST',
       url: `/conversations/${convId}/messages`,
       headers: { authorization: `Bearer ${tokenD}` },
-      payload: { body: 'Attempt plaintext downgrade' },
+      payload: { body: 'Plaintext message works' },
     });
-    expect(plainAfterLock.statusCode).toBe(403);
-    expect(plainAfterLock.json().error.code).toBe('encryption_required');
+    expect(plainAfterLock.statusCode).toBe(201);
+    expect(plainAfterLock.json().data.body).toBe('Plaintext message works');
   });
 
   it('WS encrypted message fans out envelope and locked conversation rejects plaintext via WS', async () => {
@@ -264,20 +264,21 @@ describe('E2E-3 1:1 DM Encryption & Conversation Lock', () => {
     expect(delivered.payload.message.body).toBeNull();
     expect(delivered.payload.message.envelope).toEqual(envelope);
 
-    // Subsequent plaintext over WS MUST return error encryption_required
+    // Subsequent plaintext over WS succeeds while E2E is disabled
+    const ackPromise = waitForMessage(wsE, (m) => m.type === 'message.sent' && m.ackId === 'plain-ws-downgrade');
     wsE.send(
       JSON.stringify({
         type: 'message.send',
         id: 'plain-ws-downgrade',
         payload: {
           conversationId: convId,
-          body: 'Downgrade attempt',
+          body: 'Plaintext WS works',
         },
       })
     );
-    const errMsg = await waitForMessage(wsE, (m) => m.type === 'error');
-    expect(errMsg.ackId).toBe('plain-ws-downgrade');
-    expect(errMsg.payload.code).toBe('encryption_required');
+    const ackMsg = await ackPromise;
+    expect(ackMsg.payload.delivered).toBe(true);
+    expect(ackMsg.payload.message.body).toBe('Plaintext WS works');
   });
 
   it('explicit POST /conversations/:id/encryption locks conversation and blocks plaintext', async () => {
@@ -298,8 +299,8 @@ describe('E2E-3 1:1 DM Encryption & Conversation Lock', () => {
       headers: { authorization: `Bearer ${tokenA}` },
       payload: { body: 'Plaintext after explicit lock' },
     });
-    expect(plainRes.statusCode).toBe(403);
-    expect(plainRes.json().error.code).toBe('encryption_required');
+    expect(plainRes.statusCode).toBe(201);
+    expect(plainRes.json().data.body).toBe('Plaintext after explicit lock');
   });
 
   it('block filter still applies to encrypted messages', async () => {

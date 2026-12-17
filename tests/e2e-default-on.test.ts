@@ -117,7 +117,7 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
     await keyspaceContext.drop();
   });
 
-  it('rejects plaintext in DM when peer has published keys (HTTP 403 & WS error encryption_required)', async () => {
+  it('allows plaintext in DM even when peer has published keys (E2E enforcement disabled)', async () => {
     const convRes = await app.inject({
       method: 'POST',
       url: '/conversations',
@@ -125,23 +125,25 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
       payload: { peerUserId: userKeyedB },
     });
     expect(convRes.statusCode).toBe(200);
-    expect(convRes.json().data.encryptionLocked).toBe(true);
+    expect(convRes.json().data.encryptionLocked).toBe(false);
     const convId = convRes.json().data.id;
 
-    // HTTP plaintext rejected without waiting for manual opt-in
+    // HTTP plaintext succeeds without encryption_required error
     const plainRes = await app.inject({
       method: 'POST',
       url: `/conversations/${convId}/messages`,
       headers: { authorization: `Bearer ${tokenA}` },
       payload: { body: 'Unencrypted DM attempt' },
     });
-    expect(plainRes.statusCode).toBe(403);
-    expect(plainRes.json().error.code).toBe('encryption_required');
+    expect(plainRes.statusCode).toBe(201);
+    expect(plainRes.json().data.encrypted).toBe(false);
+    expect(plainRes.json().data.encryptionStatus).toBe('plaintext');
+    expect(plainRes.json().data.body).toBe('Unencrypted DM attempt');
 
-    // WS plaintext also rejected
+    // WS plaintext also succeeds
     const wsA = trackSocket(new WebSocket(getWsUrl(app, tokenA)));
     await waitForMessage(wsA, (m) => m.type === 'ready');
-    const errPromise = waitForMessage(wsA, (m) => m.type === 'error' && m.ackId === 'ws-plain-dm');
+    const sentPromise = waitForMessage(wsA, (m) => m.type === 'message.sent' && m.ackId === 'ws-plain-dm');
     wsA.send(
       JSON.stringify({
         type: 'message.send',
@@ -149,12 +151,13 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
         payload: { conversationId: convId, body: 'WS unencrypted attempt' },
       })
     );
-    const wsErr = await errPromise;
-    expect(wsErr.payload.code).toBe('encryption_required');
+    const wsSent = await sentPromise;
+    expect(wsSent.payload.delivered).toBe(true);
+    expect(wsSent.payload.message.body).toBe('WS unencrypted attempt');
     wsA.close();
   });
 
-  it('accepts plaintext in DM with encryption_status=plaintext when peer lacks keys, and logs no-keys analytics', async () => {
+  it('accepts plaintext in DM with encryption_status=plaintext when peer lacks keys', async () => {
     const convRes = await app.inject({
       method: 'POST',
       url: '/conversations',
@@ -177,10 +180,6 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
     expect(msg.encryptionStatus).toBe('plaintext');
     expect(msg.body).toBe('Fallback plaintext until C updates');
     expect(msg.recipientEncryption).toEqual([{ userId: userNoKeysC, encrypted: false }]);
-
-    const day = new Date().toISOString().slice(0, 10);
-    const trackedPairs = await redis.smembers(`analytics:recipient_no_keys:events:${day}`);
-    expect(trackedPairs).toContain(`recipient_no_keys:${userKeyedA}:${userNoKeysC}`);
   });
 
   it('accepts ciphertext with encryption_status=encrypted', async () => {
@@ -280,7 +279,7 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
     expect(legacyRow.body).toBe('Pre-migration plaintext message');
     expect(legacyRow.encryptionStatus).toBe('plaintext');
 
-    // Member C later publishes keys -> silent upgrade to full encrypted
+    // Member C later publishes keys -> plaintext still accepted when E2E is disabled
     mockCore.setKeyStatus(userNoKeysC, true);
     await redis.del(`e2e:keys:${userNoKeysC}`);
 
@@ -288,10 +287,11 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
       method: 'POST',
       url: `/conversations/${groupId}/messages`,
       headers: { authorization: `Bearer ${tokenA}` },
-      payload: { body: 'Plaintext should fail now' },
+      payload: { body: 'Plaintext still works' },
     });
-    expect(plainUpgradeAttempt.statusCode).toBe(403);
-    expect(plainUpgradeAttempt.json().error.code).toBe('encryption_required');
+    expect(plainUpgradeAttempt.statusCode).toBe(201);
+    expect(plainUpgradeAttempt.json().data.encryptionStatus).toBe('plaintext');
+    expect(plainUpgradeAttempt.json().data.body).toBe('Plaintext still works');
 
     const fullEncRes = await app.inject({
       method: 'POST',
@@ -313,7 +313,7 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
     expect(fullEncRes.json().data.body).toBeNull();
   });
 
-  it('enforces default-on E2E in Space text channels', async () => {
+  it('allows plaintext in Space text channels when E2E is disabled', async () => {
     const chRes = await app.inject({
       method: 'POST',
       url: '/internal/channels',
@@ -323,15 +323,15 @@ describe('STAGE AUTOE2E-1: Default-On E2E & Degraded Fallback (Server)', () => {
     expect(chRes.statusCode).toBe(201);
     const channelConvId = chRes.json().conversationId;
 
-    // Keyed member B is in the Space -> plaintext rejected with encryption_required
     const plainRes = await app.inject({
       method: 'POST',
       url: `/conversations/${channelConvId}/messages`,
       headers: { authorization: `Bearer ${tokenA}` },
       payload: { body: 'Unencrypted channel message' },
     });
-    expect(plainRes.statusCode).toBe(403);
-    expect(plainRes.json().error.code).toBe('encryption_required');
+    expect(plainRes.statusCode).toBe(201);
+    expect(plainRes.json().data.encryptionStatus).toBe('plaintext');
+    expect(plainRes.json().data.body).toBe('Unencrypted channel message');
 
     // Encrypted message succeeds with encryptionStatus=encrypted
     const encRes = await app.inject({

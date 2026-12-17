@@ -1,8 +1,6 @@
 import type { Redis } from 'ioredis';
 import type { Conversation } from '../db/repositories/conversations.js';
 import type { EncryptionStatus, MultiDeviceEnvelopeEntry, RecipientEncryptionEntry } from '../db/repositories/messages.js';
-import { ForbiddenError } from './errors.js';
-import { fetchRecipientsKeyStatus } from './key-status.js';
 import { capture } from './analytics.js';
 
 export interface EvaluateE2EParams {
@@ -122,7 +120,6 @@ export async function evaluateDefaultOnE2E(
     recipientEncryption,
     encryptionFallback,
     redis,
-    coreUrl,
     spacesUrl,
     internalToken,
     logger,
@@ -226,40 +223,9 @@ export async function evaluateDefaultOnE2E(
     };
   }
 
-  // Case 2: Client sent plaintext (encrypted: false)
-  if (encryptionFallback === 'encrypt_error') {
-    logger?.warn?.(
-      { conversationId: conv.id, senderId },
-      'Client reported E2E encrypt_error fallback to plaintext'
-    );
+  // E2E enforcement disabled for now: accept plaintext messages unconditionally.
+  if (recipientIds.length > 0 && encryptionFallback === 'encrypt_error') {
     capture(senderId, 'e2e_encrypt_error_fallback', { conversationId: conv.id });
-    return {
-      encryptionStatus: 'plaintext',
-      storeEncrypted: false,
-      storePlaintextBody: true,
-      recipientEncryption: recipientIds.map((uid) => ({ userId: uid, encrypted: false })),
-    };
-  }
-
-  const keyStatusMap = await fetchRecipientsKeyStatus(
-    redis,
-    coreUrl,
-    internalToken,
-    recipientIds,
-    logger
-  );
-  const keyedRecipients = recipientIds.filter((uid) => keyStatusMap.get(uid) === true);
-
-  if (keyedRecipients.length > 0 || conv.encryptionLocked) {
-    throw new ForbiddenError(
-      'encryption_required',
-      'This conversation is end-to-end encrypted. Plaintext messages are not allowed.'
-    );
-  }
-
-  // Degraded fallback: none of the recipients have published keys yet
-  if (recipientIds.length > 0) {
-    await recordNoKeysFallback({ senderId, recipientIds, redis, logger });
   }
 
   return {
