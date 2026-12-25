@@ -226,20 +226,16 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       // NOTE: Filter must be applied AFTER pagination (fetch page, then filter) — otherwise hasMore math breaks.
       const hasMore = messages.length === limit;
 
-      // Update per-channel read state when opening the latest page of a space channel
+      // Update per-channel read state asynchronously so it never blocks loading messages
       if (conv.kind === 'channel' && !before && messages.length > 0) {
         const latest = messages[0];
         if (latest) {
-          await fastify.repos.channelReadState.upsert(
-            currentUserId,
-            id,
-            latest.id,
-            latest.createdAt
-          );
+          void fastify.repos.channelReadState
+            .upsert(currentUserId, id, latest.id, latest.createdAt)
+            .catch(() => undefined);
         }
       }
 
-      let filteredMessages = messages;
       const otherSenderIds = Array.from(
         new Set(
           messages
@@ -248,35 +244,38 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         )
       );
 
-      if (otherSenderIds.length > 0 && fastify.config?.INTERNAL_TOKEN) {
-        const blockMap = await checkBlockStatus(
-          fastify.redis,
-          fastify.config.CORE_URL,
-          fastify.config.INTERNAL_TOKEN,
-          currentUserId,
-          otherSenderIds,
-          request.log
-        );
-        filteredMessages = messages.filter(
-          (m) =>
-            m.kind === 'system' ||
-            !m.senderId ||
-            m.senderId === currentUserId ||
-            !blockMap.get(m.senderId)?.blocked
-        );
-      }
-
-      const msgIds = filteredMessages.map((m) => m.id);
-      const reactionsMap = await fastify.repos.reactions.batchLoadForMessages(id, msgIds);
-
+      // Run block-status check, reactions batch, and reply previews batch in parallel!
+      const msgIdsAll = messages.map((m) => m.id);
       const replyToIds = Array.from(
         new Set(
-          filteredMessages
+          messages
             .map((m) => m.replyToId)
             .filter((rid): rid is string => Boolean(rid))
         )
       );
-      const replyPreviewsMap = await fastify.repos.messages.batchLoadPreviews(id, replyToIds);
+
+      const [blockMap, reactionsMap, replyPreviewsMap] = await Promise.all([
+        otherSenderIds.length > 0 && fastify.config?.INTERNAL_TOKEN
+          ? checkBlockStatus(
+              fastify.redis,
+              fastify.config.CORE_URL,
+              fastify.config.INTERNAL_TOKEN,
+              currentUserId,
+              otherSenderIds,
+              request.log
+            )
+          : Promise.resolve(new Map()),
+        fastify.repos.reactions.batchLoadForMessages(id, msgIdsAll),
+        fastify.repos.messages.batchLoadPreviews(id, replyToIds),
+      ]);
+
+      const filteredMessages = messages.filter(
+        (m) =>
+          m.kind === 'system' ||
+          !m.senderId ||
+          m.senderId === currentUserId ||
+          !blockMap.get(m.senderId)?.blocked
+      );
 
       const threadSummaryMap = new Map<
         string,
