@@ -8,6 +8,7 @@ import {
   isSpaceConversationKind,
 } from '../lib/space-permissions.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
+import { getCachedUserProfile, type CachedUserProfile } from '../lib/profile-cache.js';
 
 const createChannelBodySchema = z
   .object({
@@ -1837,4 +1838,110 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
 
     return reply.status(201).send({ data: formatted });
   });
+
+  // GET /internal/channels/:conversationId/messages?limit=50&before=<messageId>
+  // Read-only message fetch for Open Community spaces (spaces-service verifies visibility === 'open').
+  fastify.get(
+    '/internal/channels/:conversationId/messages',
+    async (request, reply) => {
+      const { conversationId } = request.params as { conversationId: string };
+      if (!isValidUuid(conversationId)) {
+        return reply.status(400).send({
+          error: { code: 'invalid_uuid', message: 'Invalid conversation id' },
+        });
+      }
+
+      const conv = await fastify.repos.conversations.getById(conversationId);
+      if (!conv || !isSpaceConversationKind(conv.kind)) {
+        return reply.status(404).send({
+          error: { code: 'channel_not_found', message: 'Channel conversation not found' },
+        });
+      }
+
+      const rawQuery = (request.query ?? {}) as { limit?: string; before?: string };
+      const limit = Math.min(Math.max(Number(rawQuery.limit) || 50, 1), 100);
+      const before = rawQuery.before && isValidUuid(rawQuery.before) ? rawQuery.before : undefined;
+
+      const messages = await fastify.repos.messages.listBefore(conversationId, before, limit);
+      const hasMore = messages.length === limit;
+
+      const msgIds = messages.map((m) => m.id);
+      const reactionsMap = await fastify.repos.reactions.batchLoadForMessages(conversationId, msgIds);
+
+      const replyToIds = Array.from(
+        new Set(
+          messages
+            .map((m) => m.replyToId)
+            .filter((rid): rid is string => Boolean(rid))
+        )
+      );
+      const replyPreviewsMap = await fastify.repos.messages.batchLoadPreviews(conversationId, replyToIds);
+
+      const senderIds = Array.from(
+        new Set(
+          messages
+            .map((m) => m.senderId)
+            .filter((sid): sid is string => Boolean(sid))
+        )
+      );
+      const profileMap = new Map<string, CachedUserProfile>();
+      await Promise.all(
+        senderIds.map(async (sid) => {
+          const p = await getCachedUserProfile(
+            fastify.redis,
+            fastify.config.CORE_URL,
+            fastify.config.INTERNAL_TOKEN,
+            sid,
+            request.log
+          );
+          profileMap.set(sid, p);
+        })
+      );
+
+      const data = messages.map((m) => {
+        const sender = m.senderId ? profileMap.get(m.senderId) : undefined;
+        const replyPreview = m.replyToId ? replyPreviewsMap.get(m.replyToId) : undefined;
+        const rawReactions = reactionsMap.get(m.id) || [];
+        return {
+          id: m.id,
+          conversationId: m.conversationId,
+          senderId: m.senderId,
+          sender: sender
+            ? {
+                userId: sender.userId,
+                username: sender.username,
+                name: sender.name,
+                avatarUrl: sender.avatarUrl,
+                verified: sender.verified,
+              }
+            : null,
+          body: m.deleted ? '' : m.body,
+          kind: m.kind,
+          deleted: Boolean(m.deleted),
+          createdAt: m.createdAt.toISOString(),
+          editedAt: m.editedAt ? m.editedAt.toISOString() : null,
+          replyToId: m.replyToId ?? null,
+          replyPreview: replyPreview
+            ? {
+                id: replyPreview.id,
+                senderId: replyPreview.senderId,
+                body: replyPreview.deleted ? '' : replyPreview.body,
+                deleted: Boolean(replyPreview.deleted),
+              }
+            : null,
+          fileKey: m.fileKey ?? null,
+          fileSize: m.fileSize ?? null,
+          mimeType: m.mimeType ?? null,
+          reactions: rawReactions,
+          components: m.components ?? null,
+        };
+      });
+
+      return reply.status(200).send({
+        data,
+        hasMore,
+        nextCursor: hasMore && messages.length > 0 ? messages[messages.length - 1]?.id ?? null : null,
+      });
+    }
+  );
 };
