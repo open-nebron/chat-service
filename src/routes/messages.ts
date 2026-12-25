@@ -2800,38 +2800,66 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       let hasMore = false;
       let unreadCount = 0;
-      for (const row of rawRows) {
-        const conv = await fastify.repos.conversations.getById(row.conversationId);
-        if (!conv || !isSpaceConversationKind(conv.kind)) {
-          // Mentions tab shows Space mentions only (never DMs or group chats).
-          continue;
-        }
-        try {
-          await checkChannelAccess(
-            fastify.redis,
-            fastify.config.SPACES_URL,
-            fastify.config.INTERNAL_TOKEN,
-            conv,
-            currentUserId,
-            ChannelChecks.viewAndHistory,
-            request.log
-          );
-        } catch {
-          continue;
-        }
 
-        const blocked = await isPeerBlocked(
-          fastify.redis,
-          fastify.config.CORE_URL,
-          fastify.config.INTERNAL_TOKEN,
-          currentUserId,
-          row.senderId,
-          request.log
-        );
-        if (blocked) {
-          continue;
-        }
+      // Batch & deduplicate lookups in parallel (eliminates ~400 sequential calls -> ~4 parallel batches!)
+      const uniqueConvIds = Array.from(new Set(rawRows.map((r) => r.conversationId)));
+      const convEntries = await Promise.all(
+        uniqueConvIds.map(async (cid) => [cid, await fastify.repos.conversations.getById(cid)] as const)
+      );
+      const convMap = new Map(convEntries);
 
+      // Keep only rows belonging to valid Space conversations
+      const spaceRows = rawRows.filter((row) => {
+        const conv = convMap.get(row.conversationId);
+        return Boolean(conv && isSpaceConversationKind(conv.kind));
+      });
+
+      const uniqueSpaceConvIds = Array.from(new Set(spaceRows.map((r) => r.conversationId)));
+      const uniqueSenderIds = Array.from(new Set(spaceRows.map((r) => r.senderId).filter(Boolean)));
+
+      // Check channel access once per unique channel + batch block status in parallel
+      const [accessEntries, blockMap] = await Promise.all([
+        Promise.all(
+          uniqueSpaceConvIds.map(async (cid) => {
+            const conv = convMap.get(cid);
+            if (!conv) return [cid, false] as const;
+            try {
+              await checkChannelAccess(
+                fastify.redis,
+                fastify.config.SPACES_URL,
+                fastify.config.INTERNAL_TOKEN,
+                conv,
+                currentUserId,
+                ChannelChecks.viewAndHistory,
+                request.log
+              );
+              return [cid, true] as const;
+            } catch {
+              return [cid, false] as const;
+            }
+          })
+        ),
+        uniqueSenderIds.length > 0 && fastify.config?.INTERNAL_TOKEN
+          ? checkBlockStatus(
+              fastify.redis,
+              fastify.config.CORE_URL,
+              fastify.config.INTERNAL_TOKEN,
+              currentUserId,
+              uniqueSenderIds,
+              request.log
+            )
+          : Promise.resolve(new Map()),
+      ]);
+      const accessMap = new Map(accessEntries);
+
+      const eligibleRows = spaceRows.filter(
+        (row) => accessMap.get(row.conversationId) && !blockMap.get(row.senderId)?.blocked
+      );
+
+      // Pre-compute read state and pick the page rows to hydrate
+      const rowsToHydrate: typeof eligibleRows = [];
+      const rowReadMap = new Map<string, boolean>();
+      for (const row of eligibleRows) {
         let isRead = false;
         const readState = readStateMap.get(row.conversationId);
         if (readState?.lastReadId) {
@@ -2843,37 +2871,47 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             isRead = false;
           }
         }
-
-        if (!isRead) {
-          unreadCount += 1;
-        }
-
-        if (items.length >= limit) {
+        rowReadMap.set(`${row.conversationId}:${row.messageId}`, isRead);
+        if (!isRead) unreadCount += 1;
+        if (rowsToHydrate.length < limit) {
+          rowsToHydrate.push(row);
+        } else {
           hasMore = true;
-          continue;
         }
+      }
 
-        const msg = await fastify.repos.messages.getById(row.conversationId, row.messageId);
+      // Fetch message bodies & sender profiles in parallel
+      const msgResults = await Promise.all(
+        rowsToHydrate.map((row) => fastify.repos.messages.getById(row.conversationId, row.messageId))
+      );
+      const hydrateSenderIds = Array.from(
+        new Set(msgResults.filter((m) => m && !m.deleted).map((m) => m!.senderId))
+      );
+      const senderEntries = await Promise.all(
+        hydrateSenderIds.map(async (sid) => [
+          sid,
+          await getCachedUserProfile(
+            fastify.redis,
+            fastify.config.CORE_URL,
+            fastify.config.INTERNAL_TOKEN,
+            sid,
+            request.log
+          ),
+        ] as const)
+      );
+      const senderMap = new Map(senderEntries);
+
+      for (let i = 0; i < rowsToHydrate.length; i++) {
+        const row = rowsToHydrate[i];
+        const msg = msgResults[i];
+        if (!row) continue;
+        const isRead = rowReadMap.get(`${row.conversationId}:${row.messageId}`) ?? false;
         if (!msg || msg.deleted) {
           if (!isRead) unreadCount = Math.max(0, unreadCount - 1);
           continue;
         }
-
-        const sender = await getCachedUserProfile(
-          fastify.redis,
-          fastify.config.CORE_URL,
-          fastify.config.INTERNAL_TOKEN,
-          msg.senderId,
-          request.log
-        );
-
-        const conversationPreview = {
-          kind: conv.kind,
-          name: conv.name ? `#${conv.name}` : 'Channel',
-          peerName: null,
-          avatarUrl: null,
-        };
-
+        const conv = convMap.get(row.conversationId)!;
+        const sender = senderMap.get(msg.senderId)!;
         items.push({
           conversationId: row.conversationId,
           messageId: row.messageId,
@@ -2883,7 +2921,12 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           channelId: conv.channelId ?? row.conversationId,
           isRead,
           sender,
-          conversationPreview,
+          conversationPreview: {
+            kind: conv.kind,
+            name: conv.name ? `#${conv.name}` : 'Channel',
+            peerName: null,
+            avatarUrl: null,
+          },
           createdAt: msg.createdAt.toISOString(),
         });
       }
