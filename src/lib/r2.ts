@@ -29,7 +29,7 @@ export function getR2Client(cfg: Config): S3Client {
       accessKeyId: cfg.R2_ACCESS_KEY_ID,
       secretAccessKey: cfg.R2_SECRET_ACCESS_KEY,
     },
-    forcePathStyle: cfg.NODE_ENV !== 'production',
+    forcePathStyle: !cfg.R2_ENDPOINT.includes('cloudflarestorage.com'),
   });
 
   return cachedS3Client;
@@ -50,7 +50,7 @@ export function getR2PresignClient(cfg: Config): S3Client {
       accessKeyId: cfg.R2_ACCESS_KEY_ID,
       secretAccessKey: cfg.R2_SECRET_ACCESS_KEY,
     },
-    forcePathStyle: cfg.NODE_ENV !== 'production',
+    forcePathStyle: !cfg.R2_ENDPOINT.includes('cloudflarestorage.com'),
   });
 
   return cachedPresignS3Client;
@@ -64,6 +64,13 @@ const MIME_TO_EXT: Record<string, string> = {
   'video/mp4': 'mp4',
   'video/webm': 'webm',
   'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
   'audio/ogg': 'ogg',
   'audio/webm': 'webm',
   'application/pdf': 'pdf',
@@ -71,7 +78,8 @@ const MIME_TO_EXT: Record<string, string> = {
 };
 
 export function generateChatMediaKey(userId: string, mimeType: string, isEncrypted: boolean): string {
-  const ext = isEncrypted ? 'enc' : (MIME_TO_EXT[mimeType] || 'bin');
+  const baseMime = (mimeType || '').split(';')[0]!.trim().toLowerCase();
+  const ext = isEncrypted ? 'enc' : (MIME_TO_EXT[baseMime] || 'bin');
   return `chat-media/${userId}/${crypto.randomUUID()}.${ext}`;
 }
 

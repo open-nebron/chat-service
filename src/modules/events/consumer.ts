@@ -249,6 +249,12 @@ export class RedisStreamEventConsumer {
         return;
       }
 
+      // Self-emitted chat.message.created is consumed by notifications-service, not chat-service
+      if (fields.type === 'chat.message.created') {
+        await this.ack(messageId);
+        return;
+      }
+
       event = parseEvent({
         type: fields.type,
         payload: payloadObj,

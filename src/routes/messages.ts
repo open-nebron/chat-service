@@ -1,6 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify';
 import crypto from 'node:crypto';
 import { z } from 'zod';
+import cassandra from 'cassandra-driver';
+import { compareTimeUuids } from '../db/repositories/receipts.js';
 import { isValidUuid } from '../lib/conversation-id.js';
 import { AppError, ForbiddenError, NotFoundError, SlowModeError } from '../lib/errors.js';
 import { isPeerBlocked, filterGroupRecipients, checkBlockStatus } from '../lib/block-check.js';
@@ -2734,18 +2736,20 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       const { limit, before } = queryResult.data;
       const currentUserId = request.user!.userId;
 
-      // Overfetch slightly to account for deleted messages, non-member groups, or blocked senders
-      const rawRows = await fastify.repos.messages.listMentionsByUser(
-        currentUserId,
-        before,
-        limit + 10
-      );
+      // Overfetch so skipping DMs, deleted messages, non-member channels, or blocked senders still fills the page.
+      const [rawRows, readStateMap] = await Promise.all([
+        fastify.repos.messages.listMentionsByUser(currentUserId, before, Math.min(limit + 40, 100)),
+        fastify.repos.channelReadState.listForUser(currentUserId),
+      ]);
 
       const items: Array<{
         conversationId: string;
         messageId: string;
         body: string;
         senderId: string;
+        spaceId: string | null;
+        channelId: string | null;
+        isRead: boolean;
         sender: {
           userId: string;
           username: string;
@@ -2763,31 +2767,24 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }> = [];
 
       let hasMore = false;
+      let unreadCount = 0;
       for (const row of rawRows) {
-        if (items.length >= limit) {
-          hasMore = true;
-          break;
-        }
-
         const conv = await fastify.repos.conversations.getById(row.conversationId);
-        if (!conv) {
+        if (!conv || !isSpaceConversationKind(conv.kind)) {
+          // Mentions tab shows Space mentions only (never DMs or group chats).
           continue;
         }
-        if (isSpaceConversationKind(conv.kind)) {
-          try {
-            await checkChannelAccess(
-              fastify.redis,
-              fastify.config.SPACES_URL,
-              fastify.config.INTERNAL_TOKEN,
-              conv,
-              currentUserId,
-              ChannelChecks.viewAndHistory,
-              request.log
-            );
-          } catch {
-            continue;
-          }
-        } else if (!conv.memberIds.includes(currentUserId)) {
+        try {
+          await checkChannelAccess(
+            fastify.redis,
+            fastify.config.SPACES_URL,
+            fastify.config.INTERNAL_TOKEN,
+            conv,
+            currentUserId,
+            ChannelChecks.viewAndHistory,
+            request.log
+          );
+        } catch {
           continue;
         }
 
@@ -2803,8 +2800,30 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           continue;
         }
 
+        let isRead = false;
+        const readState = readStateMap.get(row.conversationId);
+        if (readState?.lastReadId) {
+          try {
+            const msgUuid = cassandra.types.TimeUuid.fromString(row.messageId);
+            const lastReadUuid = cassandra.types.TimeUuid.fromString(readState.lastReadId);
+            isRead = compareTimeUuids(msgUuid, lastReadUuid) <= 0;
+          } catch {
+            isRead = false;
+          }
+        }
+
+        if (!isRead) {
+          unreadCount += 1;
+        }
+
+        if (items.length >= limit) {
+          hasMore = true;
+          continue;
+        }
+
         const msg = await fastify.repos.messages.getById(row.conversationId, row.messageId);
         if (!msg || msg.deleted) {
+          if (!isRead) unreadCount = Math.max(0, unreadCount - 1);
           continue;
         }
 
@@ -2816,45 +2835,21 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           request.log
         );
 
-        let conversationPreview: {
-          kind: string;
-          name: string | null;
-          peerName: string | null;
-          avatarUrl: string | null;
+        const conversationPreview = {
+          kind: conv.kind,
+          name: conv.name ? `#${conv.name}` : 'Channel',
+          peerName: null,
+          avatarUrl: null,
         };
-
-        if (conv.kind === 'direct') {
-          const peerId = conv.memberIds.find((m) => m !== currentUserId) || msg.senderId;
-          const peer =
-            peerId === sender.userId
-              ? sender
-              : await getCachedUserProfile(
-                  fastify.redis,
-                  fastify.config.CORE_URL,
-                  fastify.config.INTERNAL_TOKEN,
-                  peerId,
-                  request.log
-                );
-          conversationPreview = {
-            kind: conv.kind,
-            name: null,
-            peerName: peer.name || peer.username,
-            avatarUrl: peer.avatarUrl,
-          };
-        } else {
-          conversationPreview = {
-            kind: conv.kind,
-            name: conv.name ?? 'Group',
-            peerName: null,
-            avatarUrl: null,
-          };
-        }
 
         items.push({
           conversationId: row.conversationId,
           messageId: row.messageId,
           body: msg.encrypted ? '[Encrypted message]' : (msg.body ?? ''),
           senderId: msg.senderId,
+          spaceId: conv.spaceId ?? null,
+          channelId: conv.channelId ?? row.conversationId,
+          isRead,
           sender,
           conversationPreview,
           createdAt: msg.createdAt.toISOString(),
@@ -2864,7 +2859,99 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(200).send({
         data: items,
         hasMore,
+        unreadCount,
       });
+    }
+  );
+
+  // POST /users/me/mentions/read — mark one or all Space mentions read (syncs with channel_read_state)
+  fastify.post(
+    '/users/me/mentions/read',
+    {
+      preHandler: fastify.authenticate,
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: 60000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const bodySchema = z
+        .object({
+          conversationId: z.string().optional(),
+          messageId: z.string().optional(),
+        })
+        .strict();
+      const parsed = bodySchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        throw new AppError('invalid_payload', parsed.error.message, 400);
+      }
+
+      const currentUserId = request.user!.userId;
+      const { conversationId, messageId } = parsed.data;
+
+      if (conversationId && messageId) {
+        if (!isValidUuid(conversationId) || !isValidUuid(messageId)) {
+          throw new AppError('invalid_uuid', 'Invalid conversation or message id', 400);
+        }
+        const conv = await fastify.repos.conversations.getById(conversationId);
+        if (!conv || !isSpaceConversationKind(conv.kind)) {
+          throw new NotFoundError('conversation_not_found', 'Space channel not found');
+        }
+        const msg = await fastify.repos.messages.getById(conversationId, messageId);
+        await fastify.repos.channelReadState.upsert(
+          currentUserId,
+          conversationId,
+          messageId,
+          msg?.createdAt ?? new Date()
+        );
+        return reply.status(200).send({ ok: true, markedCount: 1 });
+      }
+
+      // Mark all recent Space mentions read by advancing channel_read_state to the latest mention per channel.
+      const rawRows = await fastify.repos.messages.listMentionsByUser(currentUserId, undefined, 100);
+      const latestByConv = new Map<string, { messageId: string; createdAt: Date }>();
+      for (const row of rawRows) {
+        const existing = latestByConv.get(row.conversationId);
+        if (!existing) {
+          latestByConv.set(row.conversationId, {
+            messageId: row.messageId,
+            createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+          });
+          continue;
+        }
+        try {
+          if (
+            compareTimeUuids(
+              cassandra.types.TimeUuid.fromString(row.messageId),
+              cassandra.types.TimeUuid.fromString(existing.messageId)
+            ) > 0
+          ) {
+            latestByConv.set(row.conversationId, {
+              messageId: row.messageId,
+              createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+            });
+          }
+        } catch {
+          // Ignore malformed TimeUuid
+        }
+      }
+
+      let markedCount = 0;
+      for (const [convId, entry] of latestByConv.entries()) {
+        const conv = await fastify.repos.conversations.getById(convId);
+        if (!conv || !isSpaceConversationKind(conv.kind)) continue;
+        await fastify.repos.channelReadState.upsert(
+          currentUserId,
+          convId,
+          entry.messageId,
+          entry.createdAt
+        );
+        markedCount += 1;
+      }
+
+      return reply.status(200).send({ ok: true, markedCount });
     }
   );
 
