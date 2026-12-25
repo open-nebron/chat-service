@@ -15,6 +15,7 @@ import {
 } from '../lib/space-permissions.js';
 import { canManageMessages } from '@nebron/permissions';
 import { capture } from '../lib/analytics.js';
+import { getPlatformConfig } from '../lib/platform-config.js';
 import { recordMessageLiveStats } from '../lib/analytics-stats.js';
 import { parseMentions, parseChannelMentions } from '../lib/mention-parser.js';
 import { emitMentionEvents } from '../lib/mention-events.js';
@@ -431,6 +432,38 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const currentUserId = request.user!.userId;
+      const pcfg = await getPlatformConfig(fastify.redis);
+      if (pcfg.platform.maintenanceMode) {
+        throw new AppError(
+          'maintenance_mode',
+          pcfg.platform.maintenanceMessage || 'Nebron is currently under maintenance',
+          503
+        );
+      }
+      const msgBodyText = bodyResult.data.body;
+      if (typeof msgBodyText === 'string' && msgBodyText.length > pcfg.chat.maxMessageLength) {
+        throw new AppError(
+          'message_too_long',
+          `Message exceeds maximum length of ${pcfg.chat.maxMessageLength} characters`,
+          400
+        );
+      }
+      // Dynamic per-user message rate limit (admin-configurable)
+      if (fastify.redis && pcfg.rateLimits.messagesPerMinute > 0) {
+        const bucket = Math.floor(Date.now() / 60_000);
+        const rlKey = `rl:msg:${currentUserId}:${bucket}`;
+        const count = await fastify.redis.incr(rlKey).catch(() => 0);
+        if (count === 1) {
+          await fastify.redis.expire(rlKey, 65).catch(() => undefined);
+        }
+        if (count > pcfg.rateLimits.messagesPerMinute) {
+          throw new AppError(
+            'rate_limit_exceeded',
+            `Rate limit exceeded (${pcfg.rateLimits.messagesPerMinute} messages/min)`,
+            429
+          );
+        }
+      }
       let channelPerms = 0n;
       let threadParentConvId: string | null = null;
       if (isSpaceConversationKind(conv.kind)) {

@@ -11,6 +11,7 @@ import {
   headR2Object,
 } from '../lib/r2.js';
 import { ZenuxsQuotaClient } from '../lib/zenuxs-quota.js';
+import { getPlatformConfig } from '../lib/platform-config.js';
 import type {
   MediaLibraryRepository,
   MediaSortOption,
@@ -26,7 +27,7 @@ export interface MediaR2Adapter {
 }
 
 const reserveSchema = z.object({
-  fileSize: z.coerce.number().int().positive().max(500 * 1024 * 1024),
+  fileSize: z.coerce.number().int().positive().max(2048 * 1024 * 1024),
   mimeType: z.string().min(1).max(200),
   isEncrypted: z.boolean().optional().default(false),
 });
@@ -183,6 +184,22 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (fastif
       const userId = request.user!.userId;
       const zenuxsUserId = request.user?.zenuxsUserId ?? null;
       const { fileSize, mimeType, isEncrypted } = parsed.data;
+      const cfg = await getPlatformConfig(fastify.redis);
+      if (!cfg.uploads.uploadsEnabled) {
+        throw new AppError('uploads_disabled', 'File uploads are temporarily disabled', 503);
+      }
+      const lowerMime = mimeType.toLowerCase();
+      const maxMb = lowerMime.startsWith('video/')
+        ? cfg.uploads.maxVideoUploadMb
+        : lowerMime.startsWith('image/')
+        ? cfg.uploads.maxImageUploadMb
+        : lowerMime.startsWith('audio/')
+        ? cfg.uploads.maxAudioUploadMb
+        : cfg.uploads.maxFileUploadMb;
+      const maxBytes = maxMb * 1024 * 1024;
+      if (fileSize > maxBytes) {
+        throw new AppError('file_too_large', `File exceeds maximum allowed size of ${maxMb} MB`, 413);
+      }
 
       await quotaClient.reserveQuota(zenuxsUserId, fileSize);
 

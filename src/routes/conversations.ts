@@ -11,6 +11,7 @@ import {
   isSpaceConversationKind,
 } from '../lib/space-permissions.js';
 import { capture } from '../lib/analytics.js';
+import { getPlatformConfig } from '../lib/platform-config.js';
 
 function sanitizeGroupName(name: unknown): string {
   if (typeof name !== 'string') {
@@ -362,8 +363,10 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         throw new AppError('invalid_payload', 'memberIds must be a non-empty array', 400);
       }
 
-      if (memberIds.length > 99) {
-        throw new AppError('group_too_large', 'Group cannot exceed 100 members', 400);
+      const cfg = await getPlatformConfig(fastify.redis);
+      const maxGroupMembers = Math.max(2, cfg.groups.maxUsersPerGroup);
+      if (memberIds.length > maxGroupMembers - 1) {
+        throw new AppError('group_too_large', `Group cannot exceed ${maxGroupMembers} members`, 400);
       }
 
       const seen = new Set<string>();
@@ -380,8 +383,8 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         seen.add(mId);
       }
 
-      if (seen.size > 99) {
-        throw new AppError('group_too_large', 'Group cannot exceed 100 members', 400);
+      if (seen.size > maxGroupMembers - 1) {
+        throw new AppError('group_too_large', `Group cannot exceed ${maxGroupMembers} members`, 400);
       }
 
       const conv = await fastify.repos.conversations.createGroup({
@@ -518,9 +521,11 @@ export const conversationsRoutes: FastifyPluginAsync = async (fastify) => {
         seen.add(uId);
       }
 
+      const cfg = await getPlatformConfig(fastify.redis);
+      const maxGroupMembers = Math.max(2, cfg.groups.maxUsersPerGroup);
       const currentCount = conv.memberCount ?? conv.memberIds.length;
-      if (currentCount + seen.size > 100) {
-        throw new AppError('group_too_large', 'Group member cap of 100 exceeded', 400);
+      if (currentCount + seen.size > maxGroupMembers) {
+        throw new AppError('group_too_large', `Group member cap of ${maxGroupMembers} exceeded`, 400);
       }
 
       for (const uId of seen) {
