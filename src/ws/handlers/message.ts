@@ -1162,7 +1162,10 @@ export async function handleMessageRead(
     );
   }
 
-  if (!isSpaceConversationKind(conv.kind)) {
+  if (conv.kind === 'channel') {
+    // Private read progress is independent of public read receipt preferences.
+    await fastify.repos.channelReadState.upsert(socket.userId, conversationId, messageId, msg.createdAt);
+  } else if (!isSpaceConversationKind(conv.kind)) {
     await fastify.repos.userConversations.clearUnread(socket.userId, conversationId);
   }
 

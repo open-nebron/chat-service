@@ -13,6 +13,7 @@ export interface ChannelUnreadSummary {
   channelId: string;
   unreadCount: number;
   hasMention: boolean;
+  mentionCount: number;
   lastMessageAt: string | null;
 }
 
@@ -116,7 +117,7 @@ export class ChannelReadStateRepository {
 
     const res = await this.client.execute(query, params, { prepare: true });
     let unreadCount = 0;
-    let hasMention = false;
+    let mentionCount = 0;
 
     for (const row of res.rows) {
       if (row.deleted) continue;
@@ -126,10 +127,10 @@ export class ChannelReadStateRepository {
       if (blockedSenderIds && senderId && blockedSenderIds.has(senderId)) continue;
 
       unreadCount++;
-      if (!hasMention && Array.isArray(row.mentions)) {
+      if (Array.isArray(row.mentions)) {
         for (const m of row.mentions) {
           if (fromCassandraUuid(m) === userId) {
-            hasMention = true;
+            mentionCount++;
             break;
           }
         }
@@ -139,7 +140,8 @@ export class ChannelReadStateRepository {
     return {
       channelId,
       unreadCount,
-      hasMention,
+      hasMention: mentionCount > 0,
+      mentionCount,
       lastMessageAt,
     };
   }

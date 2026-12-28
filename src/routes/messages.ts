@@ -226,8 +226,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       // NOTE: Filter must be applied AFTER pagination (fetch page, then filter) — otherwise hasMore math breaks.
       const hasMore = messages.length === limit;
 
-      // Update per-channel read state asynchronously so it never blocks loading messages
-      if (conv.kind === 'channel' && !before && messages.length > 0) {
+      // Older clients rely on fetch-to-read. Web sends explicit receipts when visible.
+      if (conv.kind === 'channel' && request.headers['x-explicit-read'] !== '1' && !before && messages.length > 0) {
         const latest = messages[0];
         if (latest) {
           void fastify.repos.channelReadState

@@ -360,6 +360,7 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
           conversationId: convId,
           unreadCount: summary.unreadCount,
           hasMention: summary.hasMention,
+          mentionCount: summary.mentionCount,
           lastMessageAt: summary.lastMessageAt,
         };
       })
