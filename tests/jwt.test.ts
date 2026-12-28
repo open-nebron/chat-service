@@ -93,6 +93,7 @@ describe('JWT Verification and authenticate preHandler', () => {
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body.user).toEqual({
+      zenuxsUserId: null,
       userId: 'user-123',
       sessionId: 'session-xyz',
       email: 'test@nebron.com',
