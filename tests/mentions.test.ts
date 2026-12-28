@@ -259,9 +259,15 @@ describe('DM Mentions (B1-3)', () => {
       expect(m1.statusCode).toBe(201);
       expect(m2.statusCode).toBe(201);
 
-      const page1 = await app.inject({
+      const spaces = await app.inject({
         method: 'GET',
         url: '/users/me/mentions?limit=1',
+        headers: { authorization: `Bearer ${tokenCharlie}` },
+      });
+      expect(spaces.json().data).toEqual([]);
+      const page1 = await app.inject({
+        method: 'GET',
+        url: '/users/me/mentions?scope=all&limit=1',
         headers: { authorization: `Bearer ${tokenCharlie}` },
       });
       expect(page1.statusCode).toBe(200);
@@ -274,7 +280,7 @@ describe('DM Mentions (B1-3)', () => {
 
       const page2 = await app.inject({
         method: 'GET',
-        url: `/users/me/mentions?limit=1&before=${encodeURIComponent(p1Body.data[0].createdAt)}`,
+        url: `/users/me/mentions?scope=all&limit=1&before=${encodeURIComponent(p1Body.data[0].createdAt)}`,
         headers: { authorization: `Bearer ${tokenCharlie}` },
       });
       expect(page2.statusCode).toBe(200);

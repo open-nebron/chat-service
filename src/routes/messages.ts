@@ -2776,6 +2776,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         .object({
           limit: z.coerce.number().int().min(1).max(50).default(20),
           before: z.string().optional(),
+          scope: z.enum(['spaces', 'all']).default('spaces'),
         })
         .strict();
       const queryResult = querySchema.safeParse(request.query);
@@ -2783,7 +2784,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new AppError('invalid_payload', queryResult.error.message, 400);
       }
 
-      const { limit, before } = queryResult.data;
+      const { limit, before, scope } = queryResult.data;
       const currentUserId = request.user!.userId;
 
       // Overfetch so skipping DMs, deleted messages, non-member channels, or blocked senders still fills the page.
@@ -2826,21 +2827,31 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       );
       const convMap = new Map(convEntries);
 
-      // Keep only rows belonging to valid Space conversations
-      const spaceRows = rawRows.filter((row) => {
+      // Space badges stay scoped to channels. Only the unified inbox opts into chat mentions.
+      const candidateRows = rawRows.filter((row) => {
         const conv = convMap.get(row.conversationId);
-        return Boolean(conv && isSpaceConversationKind(conv.kind));
+        if (!conv) return false;
+        if (isSpaceConversationKind(conv.kind)) return true;
+        return scope === 'all' && ['direct', 'group'].includes(conv.kind) &&
+          conv.memberIds.includes(currentUserId) && (!conv.requestState || conv.requestState === 'active');
       });
 
-      const uniqueSpaceConvIds = Array.from(new Set(spaceRows.map((r) => r.conversationId)));
-      const uniqueSenderIds = Array.from(new Set(spaceRows.map((r) => r.senderId).filter(Boolean)));
+      const candidateIds = Array.from(new Set(candidateRows.map((r) => r.conversationId)));
+      const uniqueSenderIds = Array.from(new Set(candidateRows.map((r) => r.senderId).filter(Boolean)));
 
       // Check channel access once per unique channel + batch block status in parallel
+      const chatReads = new Map<string, string>();
       const [accessEntries, blockMap] = await Promise.all([
         Promise.all(
-          uniqueSpaceConvIds.map(async (cid) => {
+          candidateIds.map(async (cid) => {
             const conv = convMap.get(cid);
             if (!conv) return [cid, false] as const;
+            if (!isSpaceConversationKind(conv.kind)) {
+              const receipts = await fastify.repos.receipts.list(cid);
+              const own = receipts.find(receipt => receipt.userId === currentUserId);
+              if (own) chatReads.set(cid, own.lastReadId);
+              return [cid, true] as const;
+            }
             try {
               await checkChannelAccess(
                 fastify.redis,
@@ -2870,7 +2881,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       ]);
       const accessMap = new Map(accessEntries);
 
-      const eligibleRows = spaceRows.filter(
+      const eligibleRows = candidateRows.filter(
         (row) => accessMap.get(row.conversationId) && !blockMap.get(row.senderId)?.blocked
       );
 
@@ -2879,11 +2890,11 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       const rowReadMap = new Map<string, boolean>();
       for (const row of eligibleRows) {
         let isRead = false;
-        const readState = readStateMap.get(row.conversationId);
-        if (readState?.lastReadId) {
+        const lastReadId = chatReads.get(row.conversationId) ?? readStateMap.get(row.conversationId)?.lastReadId;
+        if (lastReadId) {
           try {
             const msgUuid = cassandra.types.TimeUuid.fromString(row.messageId);
-            const lastReadUuid = cassandra.types.TimeUuid.fromString(readState.lastReadId);
+            const lastReadUuid = cassandra.types.TimeUuid.fromString(lastReadId);
             isRead = compareTimeUuids(msgUuid, lastReadUuid) <= 0;
           } catch {
             isRead = false;
@@ -2941,7 +2952,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           sender,
           conversationPreview: {
             kind: conv.kind,
-            name: conv.name ? `#${conv.name}` : 'Channel',
+            name: isSpaceConversationKind(conv.kind) ? (conv.name ? `#${conv.name}` : 'Channel') : (conv.name || 'Direct message'),
             peerName: null,
             avatarUrl: null,
           },
