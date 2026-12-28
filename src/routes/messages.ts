@@ -1,4 +1,5 @@
-import type { FastifyPluginAsync } from 'fastify';
+import { registerSchedules } from '../jobs/scheduled-messages.js';
+import type { FastifyPluginAsync, FastifyBaseLogger } from 'fastify';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import cassandra from 'cassandra-driver';
@@ -66,6 +67,8 @@ const multiDeviceEnvelopeItemSchema = z
 const postMessageBodySchema = z
   .object({
     body: z.string().nullable().optional().default(''),
+    silent: z.boolean().optional(),
+    clientId: z.string().max(128).optional(),
     encrypted: z.boolean().optional().default(false),
     group_encrypted: z.boolean().optional().default(false),
     envelope: messageEnvelopeSchema.optional(),
@@ -410,6 +413,17 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       },
     },
     async (request, reply) => {
+      const result = await sendText(request.params, request.body, request.user!.userId, request.log);
+      return result ? reply.status(201).send(result) : reply.status(204).send();
+    }
+  );
+
+  registerSchedules(fastify, async job => {
+    await sendText({ id: job.conversationId }, { body: job.body, silent: job.silent }, job.userId, fastify.log, true);
+  });
+
+  async function sendText(params: unknown, input: unknown, currentUserId: string, log: FastifyBaseLogger, scheduled = false) {
+      const request = { params, body: input, log };
       const paramsResult = getMessagesParamsSchema.safeParse(request.params);
       if (!paramsResult.success) {
         throw new AppError('invalid_payload', paramsResult.error.message, 400);
@@ -430,7 +444,10 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         throw new NotFoundError('conversation_not_found', 'Conversation not found');
       }
 
-      const currentUserId = request.user!.userId;
+      if ((scheduled || bodyResult.data.silent) && (conv.encryptionLocked ||
+          !['direct','group'].includes(conv.kind) || (conv.requestState && conv.requestState !== 'active'))) {
+        throw new ForbiddenError('unavailable', 'This conversation does not support this delivery option');
+      }
       const pcfg = await getPlatformConfig(fastify.redis);
       if (pcfg.platform.maintenanceMode) {
         throw new AppError(
@@ -586,7 +603,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       // Check request_state
       if (conv.requestState === 'rejected') {
         // do NOT store message, return 204 silent
-        return reply.status(204).send();
+        return null;
       }
 
       if (conv.requestState === 'pending') {
@@ -702,9 +719,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
         capture(currentUserId, 'message_sent', { conversationId: id, messageId: message.id, type: message.kind || 'text' });
 
-        return reply.status(201).send({
-          data: formatted,
-        });
+        return { data: formatted };
       }
 
       let permittedRecipients: string[] = [];
@@ -724,7 +739,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
         if (permittedRecipients.length === 0) {
           // If NO members permit (all blocked or no other members) → 204 silent drop
-          return reply.status(204).send();
+          return null;
         }
       } else {
         const recipientId =
@@ -741,7 +756,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             request.log
           );
           if (isBlocked) {
-            return reply.status(204).send();
+            return null;
           }
           permittedRecipients = [recipientId];
         }
@@ -970,6 +985,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             type: 'message.new',
             payload: {
               message: formatted,
+              silent: bodyResult.data.silent,
               senderId: currentUserId,
             },
           })
@@ -978,7 +994,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         request.log.warn({ err: (err as Error).message }, 'Failed publishing new message to Redis');
       }
 
-      await emitMentionEvents({
+      if (!bodyResult.data.silent) await emitMentionEvents({
         redis: fastify.redis,
         eventsStream: fastify.config.EVENTS_STREAM,
         coreUrl: fastify.config.CORE_URL,
@@ -997,7 +1013,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         log: request.log,
       });
 
-      if (isSpaceConversationKind(conv.kind) || permittedRecipients.length > 0) {
+      if (!bodyResult.data.silent && (isSpaceConversationKind(conv.kind) || permittedRecipients.length > 0)) {
         await emitMessageCreatedEvent({
           redis: fastify.redis,
           eventsStream: fastify.config.EVENTS_STREAM,
@@ -1017,11 +1033,8 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
 
       capture(currentUserId, 'message_sent', { conversationId: id, messageId: message.id, type: message.kind || 'text' });
 
-      return reply.status(201).send({
-        data: formatted,
-      });
-    }
-  );
+      return { data: formatted };
+  }
 
   // POST /conversations/:id/messages/sticker (30/min)
   fastify.post(
