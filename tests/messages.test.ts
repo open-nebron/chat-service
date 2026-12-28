@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { Redis } from 'ioredis';
@@ -134,6 +135,23 @@ describe('Messages API and Repositories (Integration)', () => {
 
       expect(res.statusCode).toBe(403);
       expect(res.json().error.code).toBe('not_a_member');
+    });
+
+    it('a retry after reload returns the original receipt and inserts only once', async () => {
+      const clientId = randomUUID();
+      const send = () => app.inject({
+        method: 'POST',
+        url: `/conversations/${convId}/messages`,
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: { body: 'offline replay', clientId },
+      });
+      const initial = await send();
+      const replay = await send();
+      expect(initial.statusCode).toBe(201);
+      expect(replay.statusCode).toBe(201);
+      expect(replay.json().data.id).toBe(initial.json().data.id);
+      const messages = await app.repos.messages.listBefore(convId, undefined, 10);
+      expect(messages.filter(m => m.body === 'offline replay')).toHaveLength(1);
     });
 
     it('A sends → B sees it', async () => {

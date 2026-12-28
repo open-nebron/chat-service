@@ -1,3 +1,4 @@
+import { insertOnce } from '../lib/delivery-receipt.js';
 import { registerSchedules } from '../jobs/scheduled-messages.js';
 import type { FastifyPluginAsync, FastifyBaseLogger } from 'fastify';
 import crypto from 'node:crypto';
@@ -624,7 +625,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         }
 
         const storedPlainBody = e2eDecision.storePlaintextBody ? sanitized : null;
-        const message = await fastify.repos.messages.insert({
+        const delivery = await insertOnce(fastify.redis, currentUserId, id, bodyResult.data.clientId, () => fastify.repos.messages.insert({
           conversationId: id,
           senderId: currentUserId,
           body: storedPlainBody,
@@ -637,7 +638,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
           forwardedFromId: forwardOf ? forwardOf.messageId : null,
           forwardedFromSenderId: forwardOf ? forwardSenderId : null,
           forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
-        });
+        }));
+        if (delivery.receipt) return { data: delivery.receipt };
+        const message = delivery.message;
 
         await recordMessageLiveStats(fastify.redis, id, message.id);
 
@@ -827,7 +830,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const storedPlainBody = e2eDecision.storePlaintextBody ? sanitized : null;
-      const message = await fastify.repos.messages.insert({
+      const delivery = await insertOnce(fastify.redis, currentUserId, id, bodyResult.data.clientId, () => fastify.repos.messages.insert({
         conversationId: id,
         senderId: currentUserId,
         body: storedPlainBody,
@@ -841,7 +844,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         forwardedFromSenderId: forwardOf ? forwardSenderId : null,
         forwardedFromConversationId: forwardOf ? forwardOf.conversationId : null,
         mentions: mentionUserIds,
-      });
+      }));
+      if (delivery.receipt) return { data: delivery.receipt };
+      const message = delivery.message;
 
       if (conv.kind === 'channel') {
         await fastify.repos.channelReadState.upsert(
