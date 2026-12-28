@@ -809,22 +809,6 @@ export async function handleMessageSend(
     }
   }
 
-  await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id);
-
-  if (e2eDecision.encryptionStatus === 'plaintext') {
-    try {
-      await fastify.search.indexMessage({
-        id: messageRecord.id,
-        conversationId,
-        senderId: socket.userId,
-        body: sanitized,
-        createdAt: messageRecord.createdAt,
-      });
-    } catch (err) {
-      fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
-    }
-  }
-
   // Update user_conversations for sender & recipients (skip DM inbox updates for space channels/threads)
   if (!isSpaceConversationKind(conv.kind)) {
     await fastify.repos.userConversations.upsert({
@@ -838,8 +822,9 @@ export async function handleMessageSend(
     });
 
     // Update user_conversations for permitted recipients (unread +1)
-    for (const recId of permittedRecipients) {
-      await fastify.repos.userConversations.upsert({
+    for (let offset = 0; offset < permittedRecipients.length; offset += 10) {
+      const batch = permittedRecipients.slice(offset, offset + 10);
+      await Promise.all(batch.map(recId => fastify.repos.userConversations.upsert({
         userId: recId,
         conversationId,
         lastMessageId: messageRecord.id,
@@ -847,7 +832,7 @@ export async function handleMessageSend(
         lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : messageRecord.body,
         otherUserId: conv.kind === 'direct' ? socket.userId : null,
         unreadDelta: 1,
-      });
+      })));
     }
   }
 
@@ -913,6 +898,36 @@ export async function handleMessageSend(
       originSocketId: socket.id,
     })
   );
+
+  // Ack sender with delivered: true
+  if (socket.readyState === 1) socket.send(
+    JSON.stringify({
+      type: 'message.sent',
+      payload: {
+        conversationId,
+        ...(clientId ? { clientId } : {}),
+        message: formatted,
+        delivered: true,
+      },
+      ...(ackId !== undefined ? { ackId } : {}),
+    })
+  );
+
+  await recordMessageLiveStats(fastify.redis, conversationId, messageRecord.id).catch((err) => {
+    fastify.log.warn({ err }, 'Failed to record message stats');
+  });
+
+  if (e2eDecision.encryptionStatus === 'plaintext') {
+    void fastify.search.indexMessage({
+      id: messageRecord.id,
+      conversationId,
+      senderId: socket.userId,
+      body: sanitized,
+      createdAt: messageRecord.createdAt,
+    }).catch((err) => {
+      fastify.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
+    });
+  }
 
   await emitMentionEvents({
     redis: fastify.redis,
@@ -1021,20 +1036,6 @@ export async function handleMessageSend(
       }
     }
   }
-
-  // Ack sender with delivered: true
-  socket.send(
-    JSON.stringify({
-      type: 'message.sent',
-      payload: {
-        conversationId,
-        ...(clientId ? { clientId } : {}),
-        message: formatted,
-        delivered: true,
-      },
-      ...(ackId !== undefined ? { ackId } : {}),
-    })
-  );
 
   capture(socket.userId, 'message_sent', {
     conversationId,

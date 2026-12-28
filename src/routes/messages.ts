@@ -884,17 +884,15 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
       await recordMessageLiveStats(fastify.redis, id, message.id);
 
       if (e2eDecision.encryptionStatus === 'plaintext') {
-        try {
-          await fastify.search.indexMessage({
-            id: message.id,
-            conversationId: id,
-            senderId: currentUserId,
-            body: sanitized,
-            createdAt: message.createdAt,
-          });
-        } catch (err) {
+        void fastify.search.indexMessage({
+          id: message.id,
+          conversationId: id,
+          senderId: currentUserId,
+          body: sanitized,
+          createdAt: message.createdAt,
+        }).catch((err) => {
           request.log.warn({ err: (err as Error).message }, 'Failed to index message in search');
-        }
+        });
       }
 
       // Update user_conversations for sender & recipients (skip DM inbox updates for space channels/threads)
@@ -910,8 +908,9 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
         });
 
         // Update user_conversations for permitted recipients (unread +1)
-        for (const recId of permittedRecipients) {
-          await fastify.repos.userConversations.upsert({
+        for (let offset = 0; offset < permittedRecipients.length; offset += 10) {
+          const batch = permittedRecipients.slice(offset, offset + 10);
+          await Promise.all(batch.map(recId => fastify.repos.userConversations.upsert({
             userId: recId,
             conversationId: id,
             lastMessageId: message.id,
@@ -919,7 +918,7 @@ export const messagesRoutes: FastifyPluginAsync = async (fastify) => {
             lastMessageBody: e2eDecision.encryptionStatus === 'encrypted' ? null : message.body,
             otherUserId: conv.kind === 'direct' ? currentUserId : null,
             unreadDelta: 1,
-          });
+          })));
         }
       }
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { vi, describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebSocket } from 'ws';
 import type { FastifyInstance } from 'fastify';
 import type { Redis } from 'ioredis';
@@ -65,34 +65,43 @@ describe('WS message.send', () => {
     await waitForMessage(wsA, (m) => m.type === 'ready');
     await waitForMessage(wsB, (m) => m.type === 'ready');
 
-    // B sets up listener for message.new
-    const bReceivedPromise = waitForMessage(wsB, (m) => m.type === 'message.new');
+    // Neither peer should have to wait for the search service.
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const index = vi.spyOn(app.search, 'indexMessage').mockImplementationOnce(() => blocked);
+    try {
+      // B sets up listener for message.new
+      const bReceivedPromise = waitForMessage(wsB, (m) => m.type === 'message.new');
 
-    // A sends message
-    wsA.send(
-      JSON.stringify({
-        type: 'message.send',
-        payload: {
-          conversationId: convId,
-          body: 'Hello from User A!',
-        },
-        id: 'msg-req-1',
-      })
-    );
+      // A sends message
+      wsA.send(
+        JSON.stringify({
+          type: 'message.send',
+          payload: {
+            conversationId: convId,
+            body: 'Hello from User A!',
+          },
+          id: 'msg-req-1',
+        })
+      );
 
-    // A receives ack
-    const aAck = await waitForMessage(wsA, (m) => m.type === 'message.sent');
-    expect(aAck.ackId).toBe('msg-req-1');
-    expect(aAck.payload.delivered).toBe(true);
-    expect(aAck.payload.message.body).toBe('Hello from User A!');
+      // A receives ack
+      const aAck = await waitForMessage(wsA, (m) => m.type === 'message.sent');
+      expect(aAck.ackId).toBe('msg-req-1');
+      expect(aAck.payload.delivered).toBe(true);
+      expect(aAck.payload.message.body).toBe('Hello from User A!');
 
-    // B receives message.new
-    const bMsg = await bReceivedPromise;
-    expect(bMsg.type).toBe('message.new');
-    expect(bMsg.payload.senderId).toBe(userA);
-    expect(bMsg.payload.message.body).toBe('Hello from User A!');
-    expect(bMsg.payload.message.id).toBe(aAck.payload.message.id);
+      // B receives message.new
+      const bMsg = await bReceivedPromise;
+      expect(bMsg.type).toBe('message.new');
+      expect(bMsg.payload.senderId).toBe(userA);
+      expect(bMsg.payload.message.body).toBe('Hello from User A!');
+      expect(bMsg.payload.message.id).toBe(aAck.payload.message.id);
 
+    } finally {
+      release();
+      index.mockRestore();
+    }
     wsA.close();
     wsB.close();
   });
